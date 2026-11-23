@@ -94,3 +94,80 @@ def test_driver_extract_date_from_filename():
     assert d._extract_date_from_filename("Trigger_20250101_120000.root") == ("2025", "01", "01")
     with pytest.raises(ValueError):
         d._extract_date_from_filename("no_date.root")
+
+
+# --- SWF 有效折射率 ---------------------------------------------------------
+
+def test_effective_refractive_index_matches_aires_scalar():
+    """向量化版本必须与 AIRES 标量函数逐个一致（含两条分支）。"""
+    rng = np.random.default_rng(3)
+    xs, ys = 120.0, -80.0
+    zs = 3500.0
+    x = rng.uniform(-400, 400, 12)
+    y = rng.uniform(-400, 400, 12)
+    z = rng.uniform(1290, 1310, 12)
+
+    got = rf.effective_refractive_index(xs, ys, zs, x, y, z)
+    want = np.array(
+        [
+            rf.aires.GetZHSEffectiveRefractionIndex(xs, ys, zs, xi, yi, zi)
+            for xi, yi, zi in zip(x, y, z)
+        ]
+    )
+    assert np.allclose(got, want, rtol=0, atol=1e-12), (got - want)
+
+    # modr < 1000 的近距离分支
+    got_near = rf.effective_refractive_index(10.0, 5.0, 3000.0, x, y, z)
+    want_near = np.array(
+        [
+            rf.aires.GetZHSEffectiveRefractionIndex(10.0, 5.0, 3000.0, xi, yi, zi)
+            for xi, yi, zi in zip(x, y, z)
+        ]
+    )
+    assert np.allclose(got_near, want_near, rtol=0, atol=1e-12), (got_near - want_near)
+
+
+def test_swf_per_antenna_matches_mean_when_n_is_constant(monkeypatch):
+    """折射率处处相同时，逐天线与平均值必须给出同一个 chi2（对照组）。"""
+    monkeypatch.setattr(
+        rf, "effective_refractive_index", lambda xs, ys, zs, x, y, z: np.full(np.size(x), 1.0003)
+    )
+    monkeypatch.setattr(
+        rf.aires, "GetZHSEffectiveRefractionIndex", lambda *a, **k: 1.0003
+    )
+    rng = np.random.default_rng(7)
+    x = rng.uniform(-300, 300, 12)
+    y = rng.uniform(-300, 300, 12)
+    z = np.full(12, 1300.0)
+    t = (np.hypot(x - 40.0, y + 25.0) / rf.c) * 1.0003
+
+    mean_model = rf.SWF(x, y, z, t, per_antenna_n=False)
+    per_model = rf.SWF(x, y, z, t, per_antenna_n=True)
+
+    assert per_model.chi2(40.0, -25.0, 2500.0, 1) == pytest.approx(
+        mean_model.chi2(40.0, -25.0, 2500.0, 1), rel=1e-12
+    )
+
+
+def test_swf_per_antenna_changes_chi2_when_n_varies(monkeypatch):
+    """天线间折射率不同时，两种做法的 chi2 必须不同（防止空改动被当成实现）。"""
+    monkeypatch.setattr(
+        rf,
+        "effective_refractive_index",
+        lambda xs, ys, zs, x, y, z: 1.0003 + 1e-6 * np.asarray(x, dtype=float).ravel(),
+    )
+    monkeypatch.setattr(
+        rf.aires, "GetZHSEffectiveRefractionIndex", lambda *a, **k: 1.0003
+    )
+    rng = np.random.default_rng(11)
+    x = rng.uniform(-300, 300, 12)
+    y = rng.uniform(-300, 300, 12)
+    z = np.full(12, 1300.0)
+    t = np.hypot(x - 40.0, y + 25.0) / rf.c
+
+    mean_model = rf.SWF(x, y, z, t, per_antenna_n=False)
+    per_model = rf.SWF(x, y, z, t, per_antenna_n=True)
+
+    assert per_model.chi2(40.0, -25.0, 2500.0, 1) != pytest.approx(
+        mean_model.chi2(40.0, -25.0, 2500.0, 1), rel=1e-9
+    )
