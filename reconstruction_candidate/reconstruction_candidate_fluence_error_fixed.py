@@ -616,7 +616,9 @@ def energy_restruction(root_path, event_number_int, det_pos_path = None, x_xmax 
 
     #-------------------------------------------------------------------------------------------------
 
-    height = helper.get_local_altitude([rec_x_xmax, rec_y_xmax, rec_z_xmax + 1280]) # 计算重建的 Xmax 坐标对应的海拔高度
+    # 坐标表的 z 自 2026-11-23 起已是海拔 (du_coords_CoreasDC2.txt 已加站点高度 1265.5424),
+    # 这里不能再补偏移, 否则 Xmax 海拔会多算 ~1.28 km.
+    height = helper.get_local_altitude([rec_x_xmax, rec_y_xmax, rec_z_xmax]) # 计算重建的 Xmax 坐标对应的海拔高度
     logger.info(f"Local altitude at reconstructed Xmax (m): {height}")
 
     #-------------------------------------------------------------------------------------------------

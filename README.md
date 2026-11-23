@@ -296,6 +296,9 @@ ID x y z
 ```
 
 `position/du_coords_CoreasDC2.txt` 为逗号分隔版本（CoREAS DC2 布局）。
+**该表的 z 是海拔（a.s.l.，站点高度 1265.5424 m 已加入，2026-11-23）**，不是相对阵面的高度；
+消费方不得再自己补 `+1280` 之类的偏移。读到旧的 `_SWM.yaml`/`yaml` 前先确认它是哪一帧
+（2026-11-23 之前生成的源点 z 是相对阵面的）。
 `position/*_du_pair_theoretical.csv` 为 `du_pair_theoretical.py` 生成的
 DU 对理论时间差缓存（字段 `du_a, du_b, distance_m, theoretical_delta_ns`）。
 
