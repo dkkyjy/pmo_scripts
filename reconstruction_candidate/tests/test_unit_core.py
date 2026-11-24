@@ -207,9 +207,12 @@ def test_swf_free_t0_recovers_source_and_is_epoch_invariant():
 def test_swf_analytic_t0_leaks_epoch_with_per_antenna_n():
     """负对照: 减均值消元 + 逐天线 n 会把历元泄漏进 chi2（单 n 则不会）。"""
     x, y, z, src, _, t0 = _epoch_case()
-    # 显式 free_t0=False：这是被禁止的组合，保留作泄漏的负对照
-    per = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=True, free_t0=False)
-    per_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=True, free_t0=False)
+    # 被禁止的组合（逐天线 + 减均值消元）在构造期会抛 ValueError，
+    # 这里构造后直接把开关翻回去，只用来量化泄漏量级
+    per = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=True)
+    per.free_t0 = False
+    per_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=True)
+    per_far.free_t0 = False
     mean = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=False)
     mean_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=False)
 
@@ -218,3 +221,20 @@ def test_swf_analytic_t0_leaks_epoch_with_per_antenna_n():
     assert c_per_far > 100 * max(c_per, 1e-30), (c_per, c_per_far)
     # 单 n 时两历元的 chi2 都应是数值零（差异只来自浮点）
     assert abs(mean.chi2(*src, 1) - mean_far.chi2(*src, 1)) < 1e-6
+
+
+def test_swf_per_antenna_requires_free_t0():
+    """逐天线折射率必须配自由发射时刻：显式 free_t0=False 要被拒绝。"""
+    x = np.array([0.0, 100.0])
+    y = np.array([0.0, 0.0])
+    z = np.array([1300.0, 1300.0])
+    t = np.array([0.0, 1e-7])
+
+    with pytest.raises(ValueError):
+        rf.SWF(x, y, z, t, per_antenna_n=True, free_t0=False)
+    with pytest.raises(ValueError):
+        rf.SWF_fit(x, y, z, t, 0.0, 0.0, 8000.0, per_antenna_n=True, free_t0=False)
+
+    # 逐天线不指定时自动开；平均折射率默认关
+    assert rf.SWF(x, y, z, t, per_antenna_n=True).free_t0 is True
+    assert rf.SWF(x, y, z, t, per_antenna_n=False).free_t0 is False
