@@ -17,6 +17,11 @@ Coordinates in this project have two possible z frames — height above local gr
 ### Stage cache
 A per-stage artifact next to the matching YAML (`_matched`, `_PWM`, `_SWM`, …) holding that stage's output rows so a later run can skip recomputation. Validity is a signature comparison over the inputs the stage consumed, so changing an input file invalidates the cache instead of silently reusing stale rows.
 
+### 源点 (Source point)
+The fitted emission-point position `(xs, ys, zs)` a wave-front model returns: the plane-wave model fits a direction, the spherical-wave model fits this point, and downstream code turns it into a shower core and an Xmax altitude.
+
+Changes to the fit's parameterisation move this point even when the physics is equivalent; validate a change against the fit's own error bars and against known-truth events, and check that the result does not depend on an arbitrary time origin.
+
 ## Reading data
 
 ### Truth block

@@ -94,3 +94,127 @@ def test_driver_extract_date_from_filename():
     assert d._extract_date_from_filename("Trigger_20250101_120000.root") == ("2025", "01", "01")
     with pytest.raises(ValueError):
         d._extract_date_from_filename("no_date.root")
+
+
+# --- SWF 有效折射率 ---------------------------------------------------------
+
+def test_effective_refractive_index_matches_aires_scalar():
+    """向量化版本必须与 AIRES 标量函数逐个一致（含两条分支）。"""
+    rng = np.random.default_rng(3)
+    xs, ys = 120.0, -80.0
+    zs = 3500.0
+    x = rng.uniform(-400, 400, 12)
+    y = rng.uniform(-400, 400, 12)
+    z = rng.uniform(1290, 1310, 12)
+
+    got = rf.effective_refractive_index(xs, ys, zs, x, y, z)
+    want = np.array(
+        [
+            rf.aires.GetZHSEffectiveRefractionIndex(xs, ys, zs, xi, yi, zi)
+            for xi, yi, zi in zip(x, y, z)
+        ]
+    )
+    assert np.allclose(got, want, rtol=0, atol=1e-12), (got - want)
+
+    # modr < 1000 的近距离分支
+    got_near = rf.effective_refractive_index(10.0, 5.0, 3000.0, x, y, z)
+    want_near = np.array(
+        [
+            rf.aires.GetZHSEffectiveRefractionIndex(10.0, 5.0, 3000.0, xi, yi, zi)
+            for xi, yi, zi in zip(x, y, z)
+        ]
+    )
+    assert np.allclose(got_near, want_near, rtol=0, atol=1e-12), (got_near - want_near)
+
+
+def test_swf_per_antenna_matches_mean_when_n_is_constant(monkeypatch):
+    """折射率处处相同时，逐天线与平均值必须给出同一个 chi2（对照组）。"""
+    monkeypatch.setattr(
+        rf, "effective_refractive_index", lambda xs, ys, zs, x, y, z: np.full(np.size(x), 1.0003)
+    )
+    monkeypatch.setattr(
+        rf.aires, "GetZHSEffectiveRefractionIndex", lambda *a, **k: 1.0003
+    )
+    rng = np.random.default_rng(7)
+    x = rng.uniform(-300, 300, 12)
+    y = rng.uniform(-300, 300, 12)
+    z = np.full(12, 1300.0)
+    t = (np.hypot(x - 40.0, y + 25.0) / rf.c) * 1.0003
+
+    mean_model = rf.SWF(x, y, z, t, per_antenna_n=False)
+    per_model = rf.SWF(x, y, z, t, per_antenna_n=True)
+
+    assert per_model.chi2(40.0, -25.0, 2500.0, 1) == pytest.approx(
+        mean_model.chi2(40.0, -25.0, 2500.0, 1), rel=1e-12
+    )
+
+
+def test_swf_per_antenna_changes_chi2_when_n_varies(monkeypatch):
+    """天线间折射率不同时，两种做法的 chi2 必须不同（防止空改动被当成实现）。"""
+    monkeypatch.setattr(
+        rf,
+        "effective_refractive_index",
+        lambda xs, ys, zs, x, y, z: 1.0003 + 1e-6 * np.asarray(x, dtype=float).ravel(),
+    )
+    monkeypatch.setattr(
+        rf.aires, "GetZHSEffectiveRefractionIndex", lambda *a, **k: 1.0003
+    )
+    rng = np.random.default_rng(11)
+    x = rng.uniform(-300, 300, 12)
+    y = rng.uniform(-300, 300, 12)
+    z = np.full(12, 1300.0)
+    t = np.hypot(x - 40.0, y + 25.0) / rf.c
+
+    mean_model = rf.SWF(x, y, z, t, per_antenna_n=False)
+    per_model = rf.SWF(x, y, z, t, per_antenna_n=True)
+
+    assert per_model.chi2(40.0, -25.0, 2500.0, 1) != pytest.approx(
+        mean_model.chi2(40.0, -25.0, 2500.0, 1), rel=1e-9
+    )
+
+
+# --- SWF 发射时刻: 历元(invariance) -----------------------------------------
+
+def _epoch_case(per_antenna_n_value=None):
+    """合成一批可用事例：已知源点 + 逐天线折射率, 到达时间带 20 ms 历元。"""
+    rng = np.random.default_rng(13)
+    n_ant = 20
+    x = rng.uniform(-400, 400, n_ant)
+    y = rng.uniform(-600, 600, n_ant)
+    z = rng.uniform(1260, 1280, n_ant)
+    src = np.array([150.0, -220.0, 9200.0])
+    n = rf.effective_refractive_index(src[0], src[1], src[2], x, y, z)
+    d = np.linalg.norm(np.stack([x, y, z], axis=1) - src, axis=1)
+    # 1 ns 计时噪声: 让 chi2 落在 O(N) 量级, 历元不变性才有可比的基准
+    return x, y, z, src, n, d * n / rf.c + rng.normal(0.0, 1e-9, n_ant)
+
+
+def test_swf_free_t0_recovers_source_and_is_epoch_invariant():
+    """free_t0=True: 逐天线 n 下仍能恢复真值, 且整批时间平移不改变结果。"""
+    x, y, z, src, _, t0 = _epoch_case()
+    t = t0 + 0.02  # 20 ms 绝对历元
+    seed = (src + np.array([30.0, 30.0, 300.0]))
+    a = rf.SWF_fit(x, y, z, t, *seed, simplex=True, per_antenna_n=True, free_t0=True)
+    b = rf.SWF_fit(x, y, z, t + 1.0, *seed, simplex=True, per_antenna_n=True, free_t0=True)
+
+    # 1 ns 噪声 + 平谷几何: 数十米的谷内落点是统计上的正常量级, 只做数量级检查
+    assert np.linalg.norm(np.asarray(a[:3]) - src) < 200.0, a[:3]
+    # 平谷内极小点位置对初值/收敛路径有米级抖动；历元不变性应体现在 chi2 上
+    assert np.allclose(a[:3], b[:3], rtol=0, atol=1.0), (a[:3], b[:3])
+    assert a[3] == pytest.approx(b[3], rel=1e-3), (a[3], b[3])
+
+
+def test_swf_analytic_t0_leaks_epoch_with_per_antenna_n():
+    """负对照: 减均值消元 + 逐天线 n 会把历元泄漏进 chi2（单 n 则不会）。"""
+    x, y, z, src, _, t0 = _epoch_case()
+    # 显式 free_t0=False：这是被禁止的组合，保留作泄漏的负对照
+    per = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=True, free_t0=False)
+    per_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=True, free_t0=False)
+    mean = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=False)
+    mean_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=False)
+
+    c_per = per.chi2(*src, 1)
+    c_per_far = per_far.chi2(*src, 1)
+    assert c_per_far > 100 * max(c_per, 1e-30), (c_per, c_per_far)
+    # 单 n 时两历元的 chi2 都应是数值零（差异只来自浮点）
+    assert abs(mean.chi2(*src, 1) - mean_far.chi2(*src, 1)) < 1e-6
