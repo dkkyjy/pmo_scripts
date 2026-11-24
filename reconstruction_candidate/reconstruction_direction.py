@@ -263,18 +263,24 @@ class SWF:
             free_t0 (bool | None): True 时把发射时刻 t0 作为自由参数显式拟合
                 (模型 t_i = t_ref + t0 + d_i n_i / c); False 时沿用"减均值"解析消元。
                 逐天线 n 下解析消元只在 n 均匀时成立，会把绝对历元泄漏进残差，
-                故默认 ``None`` 表示"跟随 per_antenna_n"：逐天线 n 自动 free_t0=True，
-                单 n 自动 free_t0=False。显式传 False 可用于对照实验（有缺陷，
-                见 test_unit_core 的历元泄漏负对照）。
+                故 ``None`` 表示"跟随 per_antenna_n"：逐天线 n 自动 free_t0=True，
+                单 n 自动 free_t0=False。**逐天线 + free_t0=False 是禁止组合**，
+                构造时直接抛 ``ValueError``；单 n 显式传 True 允许，只是冗余参数。
         """
         self.x = x
         self.y = y
         self.z = z
         self.t = t
         self.per_antenna_n = per_antenna_n
-        # None = 跟随 per_antenna_n。约束是单向的 free_t0 >= per_antenna_n:
-        # 逐天线 n 必须配自由 t0（否则历元泄漏进残差）；单 n 时开 free_t0 只是冗余参数。
-        self.free_t0 = bool(per_antenna_n) if free_t0 is None else bool(free_t0)
+        # 约束是单向的 free_t0 >= per_antenna_n：逐天线 n 必须配自由 t0
+        # （否则历元泄漏进残差），单 n 时开 free_t0 只是冗余参数。
+        if per_antenna_n and free_t0 is False:
+            raise ValueError(
+                "per_antenna_n=True 必须配 free_t0=True（或留 None 让其自动开启）："
+                "逐天线折射率下用减均值消元会把绝对时间历元泄漏进残差，"
+                "见 docs/solutions/best-practices/swf-analytic-t0-removal-leaks-time-epoch.md"
+            )
+        self.free_t0 = True if per_antenna_n else bool(free_t0)
         # t0 以平均到达时刻为参考: 参数本身小、与数据历元无关（限值 [-1,1] s 恒有效）
         self.t_ref = float(np.mean(t))
         
