@@ -171,3 +171,50 @@ def test_swf_per_antenna_changes_chi2_when_n_varies(monkeypatch):
     assert per_model.chi2(40.0, -25.0, 2500.0, 1) != pytest.approx(
         mean_model.chi2(40.0, -25.0, 2500.0, 1), rel=1e-9
     )
+
+
+# --- SWF 发射时刻: 历元(invariance) -----------------------------------------
+
+def _epoch_case(per_antenna_n_value=None):
+    """合成一批可用事例：已知源点 + 逐天线折射率, 到达时间带 20 ms 历元。"""
+    rng = np.random.default_rng(13)
+    n_ant = 20
+    x = rng.uniform(-400, 400, n_ant)
+    y = rng.uniform(-600, 600, n_ant)
+    z = rng.uniform(1260, 1280, n_ant)
+    src = np.array([150.0, -220.0, 9200.0])
+    n = rf.effective_refractive_index(src[0], src[1], src[2], x, y, z)
+    d = np.linalg.norm(np.stack([x, y, z], axis=1) - src, axis=1)
+    # 1 ns 计时噪声: 让 chi2 落在 O(N) 量级, 历元不变性才有可比的基准
+    return x, y, z, src, n, d * n / rf.c + rng.normal(0.0, 1e-9, n_ant)
+
+
+def test_swf_free_t0_recovers_source_and_is_epoch_invariant():
+    """free_t0=True: 逐天线 n 下仍能恢复真值, 且整批时间平移不改变结果。"""
+    x, y, z, src, _, t0 = _epoch_case()
+    t = t0 + 0.02  # 20 ms 绝对历元
+    seed = (src + np.array([30.0, 30.0, 300.0]))
+    a = rf.SWF_fit(x, y, z, t, *seed, simplex=True, per_antenna_n=True, free_t0=True)
+    b = rf.SWF_fit(x, y, z, t + 1.0, *seed, simplex=True, per_antenna_n=True, free_t0=True)
+
+    # 1 ns 噪声 + 平谷几何: 数十米的谷内落点是统计上的正常量级, 只做数量级检查
+    assert np.linalg.norm(np.asarray(a[:3]) - src) < 200.0, a[:3]
+    # 平谷内极小点位置对初值/收敛路径有米级抖动；历元不变性应体现在 chi2 上
+    assert np.allclose(a[:3], b[:3], rtol=0, atol=1.0), (a[:3], b[:3])
+    assert a[3] == pytest.approx(b[3], rel=1e-3), (a[3], b[3])
+
+
+def test_swf_analytic_t0_leaks_epoch_with_per_antenna_n():
+    """负对照: 减均值消元 + 逐天线 n 会把历元泄漏进 chi2（单 n 则不会）。"""
+    x, y, z, src, _, t0 = _epoch_case()
+    # 显式 free_t0=False：这是被禁止的组合，保留作泄漏的负对照
+    per = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=True, free_t0=False)
+    per_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=True, free_t0=False)
+    mean = rf.SWF(x, y, z, t0 + 0.02, per_antenna_n=False)
+    mean_far = rf.SWF(x, y, z, t0 + 1.0, per_antenna_n=False)
+
+    c_per = per.chi2(*src, 1)
+    c_per_far = per_far.chi2(*src, 1)
+    assert c_per_far > 100 * max(c_per, 1e-30), (c_per, c_per_far)
+    # 单 n 时两历元的 chi2 都应是数值零（差异只来自浮点）
+    assert abs(mean.chi2(*src, 1) - mean_far.chi2(*src, 1)) < 1e-6

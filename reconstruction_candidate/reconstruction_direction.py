@@ -251,23 +251,34 @@ class SWF:
     
     用于定义球面波前拟合的目标函数 (chi2)，以重建簇射源点位置。
     """
-    def __init__(self, x, y, z, t, per_antenna_n=True):
+    def __init__(self, x, y, z, t, per_antenna_n=True, free_t0=None):
         """
         初始化 SWF 类。
         
         参数:
             x, y, z (numpy.ndarray): 天线位置坐标。
-            t (numpy.ndarray): 信号到达时间。
+            t (numpy.ndarray): 信号到达时间（秒）。
             per_antenna_n (bool): True 时每根天线用自身位置的有效折射率
                 (默认); False 时所有天线共用平均位置上的一个值 (旧行为)。
+            free_t0 (bool | None): True 时把发射时刻 t0 作为自由参数显式拟合
+                (模型 t_i = t_ref + t0 + d_i n_i / c); False 时沿用"减均值"解析消元。
+                逐天线 n 下解析消元只在 n 均匀时成立，会把绝对历元泄漏进残差，
+                故默认 ``None`` 表示"跟随 per_antenna_n"：逐天线 n 自动 free_t0=True，
+                单 n 自动 free_t0=False。显式传 False 可用于对照实验（有缺陷，
+                见 test_unit_core 的历元泄漏负对照）。
         """
         self.x = x
         self.y = y
         self.z = z
         self.t = t
         self.per_antenna_n = per_antenna_n
+        # None = 跟随 per_antenna_n。约束是单向的 free_t0 >= per_antenna_n:
+        # 逐天线 n 必须配自由 t0（否则历元泄漏进残差）；单 n 时开 free_t0 只是冗余参数。
+        self.free_t0 = bool(per_antenna_n) if free_t0 is None else bool(free_t0)
+        # t0 以平均到达时刻为参考: 参数本身小、与数据历元无关（限值 [-1,1] s 恒有效）
+        self.t_ref = float(np.mean(t))
         
-    def chi2(self, xs, ys, zs, rc):
+    def chi2(self, xs, ys, zs, rc, t0=None):
         """
         计算卡方值 (Chi-squared)。
         
@@ -275,11 +286,14 @@ class SWF:
         模型假设信号从源点 (xs, ys, zs) 以球面波形式传播。
         
         参数:
-            xs, ys, zs (float): 假设的源点坐标。
+            xs, ys, zs (float): 假设的源点位置。
             rc (float): 相对光速因子 (未使用，保留接口)。
+            t0 (float | None): 发射时刻（秒，相对 t_ref）；``free_t0=True`` 时参与模型。
+                传 ``None``（默认）表示对 t0 取解析极值（残差均值），即"已 profile 过
+                的 χ²"——供不跑 Minuit 的直接调用使用；Minuit 会传入显式值。
             
         返回:
-            float: Chi2 值。
+            float: 最小化的函数值 (chi2)。
         """
         dx = self.x - xs
         dy = self.y - ys
@@ -292,20 +306,29 @@ class SWF:
         else:
             n_eff = np.mean(aires.GetZHSEffectiveRefractionIndex(xs, ys, zs, np.mean(self.x), np.mean(self.y), np.mean(self.z)))
 
-        t_geo = self.t * c / n_eff
-        ts = (t_geo - dr).mean() # unit of t is s, 估算发射时间 ts
-        fmin = (t_geo - ts) - dr # 计算残差: (t_obs - t_emit) * c/n - distance
+        if self.free_t0:
+            # 显式发射时刻 (相对平均到达时刻): 残差 c(t - t_ref - t0)/n_i - d_i (米),
+            # 对时间整体平移严格不变
+            dt = self.t - self.t_ref
+            if t0 is None:
+                # 均匀方差的解析最优 t0: 残差均值
+                t0 = float(np.mean(dt - dr * n_eff / c))
+            fmin = (dt - t0) * c / n_eff - dr
+        else:
+            t_geo = self.t * c / n_eff
+            ts = (t_geo - dr).mean() # unit of t is s, 估算发射时间 ts
+            fmin = (t_geo - ts) - dr # 计算残差: (t_obs - t_emit) * c/n - distance
         chi2 = (fmin ** 2 / (6e-9 * c) ** 2).sum()
         return chi2
         
-    def __call__(self, xs, ys, zs, rc):
+    def __call__(self, xs, ys, zs, rc, t0=0.0):
         """
         使类实例可调用，以便 iminuit 使用。
         """
-        chi2 = self.chi2(xs, ys, zs, rc)
+        chi2 = self.chi2(xs, ys, zs, rc, t0)
         return chi2
 
-def SWF_fit(x, y, z, ant_t, x0, y0, z0, simplex=True, per_antenna_n=True):
+def SWF_fit(x, y, z, ant_t, x0, y0, z0, simplex=True, per_antenna_n=True, free_t0=None):
     """
     执行球面波前拟合。
     
@@ -313,25 +336,42 @@ def SWF_fit(x, y, z, ant_t, x0, y0, z0, simplex=True, per_antenna_n=True):
     
     参数:
         x, y, z (numpy.ndarray): 天线位置。
-        ant_t (numpy.ndarray): 信号到达时间。
+        ant_t (numpy.ndarray): 信号到达时间（秒）。
         x0, y0, z0 (float): 源点坐标的初始猜测值。
         per_antenna_n (bool): 透传给 :class:`SWF`；False 时退回"全部天线共用
             平均位置折射率"的旧行为，便于两臂对照。
+        free_t0 (bool | None): True 时把发射时刻作为自由参数显式拟合（对时间历元
+            严格不变）；False 沿用减均值解析消元（仅在 n 均匀时等价）；None（默认）
+            表示跟随 per_antenna_n，即逐天线 n 时自动开启。
         
     返回:
         tuple: (xs, ys, zs, fval)
         xs, ys, zs (float): 拟合得到的源点坐标。
         fval (float): 最小化的函数值 (chi2)。
     """
+    obj = SWF(x, y, z, ant_t, per_antenna_n=per_antenna_n, free_t0=free_t0)
+    free_t0 = obj.free_t0  # None 已解析为跟随 per_antenna_n
+
+    t0_init = 0.0
+    if free_t0:
+        # 用初始源点估算发射时刻（相对平均到达时刻）: t0 = <(t - t_ref) - d n / c>
+        ant_t = np.asarray(ant_t, dtype=float)
+        d0 = np.sqrt((np.asarray(x) - x0) ** 2 + (np.asarray(y) - y0) ** 2 + (np.asarray(z) - z0) ** 2)
+        if per_antenna_n:
+            n0 = effective_refractive_index(x0, y0, z0, x, y, z)
+        else:
+            n0 = np.mean(aires.GetZHSEffectiveRefractionIndex(x0, y0, z0, np.mean(x), np.mean(y), np.mean(z)))
+        t0_init = float(np.mean((ant_t - ant_t.mean()) - d0 * n0 / c))
+
     m = iminuit.Minuit(
-        SWF(x, y, z, ant_t, per_antenna_n=per_antenna_n),
-        xs = x0, ys = y0, zs = z0, rc = 1,
+        obj,
+        xs = x0, ys = y0, zs = z0, rc = 1, t0 = t0_init,
     )
     
-    m.limits = ([-3e5, 3e5], [-3e5, 3e5], [1e3, 5e4], [0, 1]) # 坐标限制范围
+    m.limits = ([-3e5, 3e5], [-3e5, 3e5], [1e3, 5e4], [0, 1], [-1.0, 1.0]) # 坐标 + t0(秒) 限制范围
     # 源坐标(x, y, z)的范围限制目前合理吗?????
 
-    m.fixed = (False, False, False, True) # 固定 rc
+    m.fixed = (False, False, False, True, not free_t0) # 固定 rc; free_t0=False 时冻结 t0
     m.errordef = 1
     m.tol = 0.0001
     if simplex:
