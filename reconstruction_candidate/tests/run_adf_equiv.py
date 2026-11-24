@@ -1,6 +1,7 @@
 """U2 数值等价门禁：`5f0040f^` 的 ADF 变体 vs 当前 `_adf_minuit`（真实 CoREAS 事例）。
 
-判据（KTD-7）：同一事例、同一初值下
+判据（KTD-7）：同一事例、同一初值下（且 ``free_wc=False``、天线数 ≤50——
+>50 天线在旧代码里走 ``len(x)>50`` 启发式，属于有意的模型变更，不在等价范围内）
     |Δtheta|,|Δphi| < 1e-6 deg, |Δdw|/dw < 1e-6, |Δfval|/fval < 1e-6, 以及 rec_x/y/z_xmax 一致。
 
 用法：
@@ -86,7 +87,10 @@ def event_arrays(cur, coords, root, index):
 def compare(cur, base, arrays, label):
     x, y, z, t, p = arrays
     init = (30.0, 180.0, 1.0)          # 两边同一初值；物理值不重要，等价性才重要
-    kw = dict(init_input=init, obs_altitude=0.0)
+    # free_wc=False：本门禁证明的是"关掉自由 wc 时与 5f0040f^ 基线等价"。
+    # >50 天线的事例在旧代码里走的是 `len(x)>50` 启发式（按峰值通量天线的视角取 wc），
+    # 那一支已被有意移除（见 ADF 自由 wc 计划 KTD2），因此不在等价范围内。
+    kw = dict(init_input=init, obs_altitude=0.0, free_wc=False)
     r_cur = cur.recons_direction_swf_adf(x, y, z, t, p, **kw)
     r_base = base.recons_direction_swf_adf(x, y, z, t, p, **kw)
 
@@ -136,6 +140,11 @@ def main():
             # 工具自身的 AttributeError/TypeError 不再被吞：那是 harness 坏了，不是数据坏了
             if arrays is None:
                 print(f"event[{i}] skipped (n_det<5)")
+                continue
+            if len(arrays[0]) > 50:
+                # 旧代码在这类事例上走 `len(x)>50` 启发式取 wc；那一支被有意移除，
+                # 不在"关掉自由 wc 后与基线等价"的范围内。
+                print(f"event[{i}] skipped (n_det={len(arrays[0])}>50: 旧行为是有意的模型变更)")
                 continue
             done += 1
             ok_all &= compare(cur, base, arrays, f"event[{i}]")

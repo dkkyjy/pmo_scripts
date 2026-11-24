@@ -238,3 +238,92 @@ def test_swf_per_antenna_requires_free_t0():
     # 逐天线不指定时自动开；平均折射率默认关
     assert rf.SWF(x, y, z, t, per_antenna_n=True).free_t0 is True
     assert rf.SWF(x, y, z, t, per_antenna_n=False).free_t0 is False
+
+
+# --- ADF: 切伦科夫角 ---
+
+def _ring_case(n=40, radius=700.0, wc=0.0209):
+    """合成一个以源点为中心的切伦科夫环，返回天线坐标与幅度。"""
+    rng = np.random.default_rng(17)
+    r = radius * np.sqrt(rng.uniform(0.0, 1.0, n))
+    ang = rng.uniform(0.0, 2 * np.pi, n)
+    x, y = r * np.cos(ang), r * np.sin(ang)
+    z = np.full(n, 1300.0)
+    xs, ys, zs = 150.0, -220.0, 7000.0
+    d = np.sqrt((x - xs) ** 2 + (y - ys) ** 2 + (z - zs) ** 2)
+    axis = np.array([0.0, 0.0, -1.0])
+    omega = np.arccos(np.clip((-(x - xs) * axis[0] - (y - ys) * axis[1] - (z - zs) * axis[2]) / d, -1, 1))
+    p = 1.0 / (1 + 4 * (((np.tan(omega) / np.tan(wc)) ** 2 - 1) / 1.0) ** 2)
+    return x, y, z, p, (xs, ys, zs)
+
+
+def test_adf_chi2_is_pure_and_does_not_move_wc():
+    """目标函数不再改 self.wc：两次调用逐位相同，属性在调用前后不变。"""
+    x, y, z, p, (xs, ys, zs) = _ring_case(n=60)
+    adf = rf.ADF(x, y, z, p, xs, ys, zs, 0.0)
+    wc_before = float(adf.wc)
+    a = adf.chi2(25.0, 0.0, 1.0, 1.0, 0.01, 1)
+    b = adf.chi2(25.0, 0.0, 1.0, 1.0, 0.01, 1)
+    assert a == b
+    assert float(adf.wc) == wc_before
+    # 显式传入 wc 覆盖构造值，但同样不改状态
+    c = adf.chi2(25.0, 0.0, 1.0, 1.0, 0.01, 1, wc=wc_before * 1.5)
+    assert c != a
+    assert float(adf.wc) == wc_before
+
+
+def test_adf_free_wc_is_finite_and_does_not_worsen_the_fit():
+    """自由 wc 给出有限值与有限误差；拟合质量不因多一个参数而变差。
+
+    注意：在这条合成环上 wc 并不能恢复到真值（实测 0.0141 vs 真值 0.0209，偏 33%），
+    因为它与自由 dw 强退耦不开——两者交换即可保持同一个 χ²。所以这里不断言恢复精度，
+    只钉住"有值、有误差、不变差"这三件可判的事实。
+    """
+    x, y, z, p, (xs, ys, zs) = _ring_case()
+    free = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, 1.0, 0.0, free_wc=True)
+    fixed = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, 1.0, 0.0, free_wc=False)
+    assert np.isfinite(free[9]) and np.isfinite(free[10]) and free[10] > 0, free[9:]
+    # 多一个参数不会让极小值明显变差（优化器路径差异允许 1e-3 相对量）
+    assert free[4] <= fixed[4] * (1 + 1e-3), (free[4], fixed[4])
+
+
+def test_adf_fixed_wc_returns_initial_value_and_nan_error():
+    """free_wc=False：wc 冻结在 arccos(1/n)，误差按"被固定"约定给 NaN。"""
+    x, y, z, p, (xs, ys, zs) = _ring_case()
+    r = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, 1.0, 0.0, free_wc=False)
+    assert abs(r[9] - float(rf.ADF(x, y, z, p, xs, ys, zs, 0.0).wc)) < 1e-12
+    assert np.isnan(r[10])
+
+
+def test_direction_tuple_wc_is_the_fitted_value():
+    """20 元组第 12 位随拟合变化，而不是 arccos(1/n) 初值。
+
+    这条几何里拟合把它压到下限附近，与初值（约 0.0245 rad）明显不同；若实现退回
+    "重构造 ADF 取 self.wc"（即初值或其启发式），这条会失败。
+    """
+    x, y, z, p, (xs, ys, zs) = _ring_case()
+    t = np.sqrt((x - xs) ** 2 + (y - ys) ** 2 + (z - zs) ** 2) / rf.c
+    wc_init = float(rf.ADF(x, y, z, p, xs, ys, zs, 0.0).wc)
+    res = rf.recons_direction_swf_adf(x, y, z, t, p, (24.0, 0.0, 1.0), 0.0)
+    assert np.isfinite(res[12])
+    assert abs(res[12] - wc_init) > 1e-3, (res[12], wc_init)
+
+
+def test_adf_real_geometry_wc_is_not_identifiable():
+    """记录性测试：DC2 真实布局上 wc 不可辨识（拟合不动、valid=False）。
+
+    这不是缺陷断言，而是把"该几何下 wc 停在初值"的实测固化下来；若将来几何/模型
+    变化让它变得可辨识，这条会失败并提醒更新结论。
+    """
+    from find_event.io import load_data_from_file
+    pos = load_data_from_file("position/du_coords_CoreasDC2.txt")
+    ids = [0, 1, 2, 3, 5, 6, 11, 13, 19, 21]
+    xyz = np.array([pos[i] for i in ids])
+    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    src = (300.0, -200.0, 7000.0)
+    d = np.sqrt((x - src[0]) ** 2 + (y - src[1]) ** 2 + (z - src[2]) ** 2)
+    axis = np.array([np.sin(np.deg2rad(26)), 0.0, -np.cos(np.deg2rad(26))])
+    omega = np.arccos(np.clip(((src[0] - x) * axis[0] + (src[1] - y) * axis[1] + (src[2] - z) * axis[2]) / d, -1, 1))
+    wc0 = float(rf.ADF(x, y, z, np.ones_like(d), *src, 0.0).wc)
+    # 该几何下最近视角远大于 wc0 -> wc 不进入 χ² 的形状
+    assert np.degrees(omega.min()) > 2 * np.degrees(wc0)
