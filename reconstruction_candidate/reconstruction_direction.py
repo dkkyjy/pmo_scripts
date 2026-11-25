@@ -879,6 +879,11 @@ def density_and_alpha_correction(E_em_GeV, rho, alpha):
     
     return E_em_GeV / (density_correction ** 2 * np.sin(alpha) ** 1.06)
 
+# ADF 的切伦科夫角边界：相对初值 arccos(1/n) 的倍数。写成常量便于对照实验。
+_ADF_WC_LOWER_FACTOR = 0.5
+_ADF_WC_UPPER_FACTOR = 2.0
+
+
 def _adf_chi2_profiled(x, y, z, p, xs, ys, zs, obs_altitude, p_sigma,
                        theta, phi, dw, wc0, B = 0.01):
     """给定 (theta, phi, dw), 解析求出最优幅度 A 及对应 chi2。
@@ -1055,7 +1060,7 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
     ``fix_dw``   —— ``dw0`` 是固定值(True)还是初值(False)
 
     ``free_wc``  —— 切伦科夫角是否作为拟合参数。初值取 ``arccos(1/n)``
-                    (构造 :class:`ADF` 时算出)，边界 ``[0.5·wc0, 2·wc0]``；
+                    (构造 :class:`ADF` 时算出)，边界 ``[0.5·wc0, 2·wc0]``（模块常量 ``_ADF_WC_UPPER_FACTOR``）；
                     False 时冻结在初值（等价于旧行为里那条"天线 ≤50"的分支）。
 
     返回 ``(theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err, wc, wc_err)``;
@@ -1065,7 +1070,8 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
     """
     if amp == "profiled":
         wc0 = float(ADF(x, y, z, ant_p, xs, ys, zs, obs_altitude, ant_p_sigma).wc)
-        wc_lo, wc_hi = max(0.5 * wc0, 1e-4), 2.0 * wc0
+        wc_lo = max(_ADF_WC_LOWER_FACTOR * wc0, 1e-4)
+        wc_hi = _ADF_WC_UPPER_FACTOR * wc0
         if fix_dw:
             def _f(theta, phi, wc):
                 return _adf_chi2_profiled(x, y, z, ant_p, xs, ys, zs, obs_altitude,
@@ -1096,7 +1102,8 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
         raise ValueError("amp='free' 需要 A0 (幅度初值)")
     adf = ADF(x, y, z, ant_p, xs, ys, zs, obs_altitude, ant_p_sigma)
     wc0 = float(adf.wc)
-    wc_lo, wc_hi = max(0.5 * wc0, 1e-4), 2.0 * wc0
+    wc_lo = max(_ADF_WC_LOWER_FACTOR * wc0, 1e-4)
+    wc_hi = _ADF_WC_UPPER_FACTOR * wc0
     m = iminuit.Minuit(
         adf,
         theta = theta0, phi = phi0, dw = dw0, A = A0, B = 0.01, rc = 1, wc = wc0,
