@@ -302,6 +302,22 @@ ID x y z
 `position/*_du_pair_theoretical.csv` 为 `du_pair_theoretical.py` 生成的
 DU 对理论时间差缓存（字段 `du_a, du_b, distance_m, theoretical_delta_ns`）。
 
+### 坐标帧对照（2026-11 实测）
+
+| 帧 | 字段 / 文件 |
+|---|---|
+| **阵面相对**（z=0 在阵列平面） | `tshower.xmax_pos_shc`（Xmax 位置）、`tshower.shower_core_pos`（z 恒为 0）、`xmax_pos_shc` 的 x/y 供 `sep` 类比较 |
+| **a.s.l.**（海拔） | `trun.origin_geoid[2]`、`trun.du_geoid[*][2]`、本表 `position/du_coords_CoreasDC2.txt`（2026-11-23 起）、`tshower.xmax_grams` 反推出的大气高度 |
+
+`a.s.l. = 阵面相对 + 1265.5424`。判据：`shower_core_pos.z ≡ 0`；用 `xmax_grams·cosθ` 反推高度得
+`z − h ≈ −1092 m`、`z + 1265.54 − h ≈ +174 m`（平大气近似残差）。
+
+**把真值 z 喂给 `GetZHSEffectiveRefractionIndex` / `effective_refractive_index` 前必须加上海拔**：
+少 1.27 km 会让 `n−1` 高估 14%、`w_c` 高估 7.4%（11.4 km 处 80.7 → 69.2 ppm，0.728° → 0.674°）。
+比较重建 z 与真值时则相反（`Δz = rec_z − 1265.5424 − xmax_pos_shc.z`）。
+`position/*_du_pair_theoretical.csv` 为 `du_pair_theoretical.py` 生成的
+DU 对理论时间差缓存（字段 `du_a, du_b, distance_m, theoretical_delta_ns`）。
+
 ## ADF 方向重建（解析幅度 A）
 
 `reconstruction_candidate/reconstruction_candidate_fluence_error_fixed.py` 末节的 ADF
