@@ -541,10 +541,12 @@ class DirectionTuple(tuple):
     """
 
     dw_fixed = False
+    wc_fitted = False
 
-    def __new__(cls, values, dw_fixed = False):
+    def __new__(cls, values, dw_fixed = False, wc_fitted = False):
         obj = super().__new__(cls, values)
         obj.dw_fixed = dw_fixed
+        obj.wc_fitted = wc_fitted
         return obj
 
 class DirectionResult(NamedTuple):
@@ -682,7 +684,7 @@ def recons_direction_swf_adf(x, y, z, t, p, init_input, obs_altitude, p_sigma=No
     for theta0 in thetalist: # 网格搜索最佳方向和 ADF 参数 (A 解析消去)
         for phi0 in philist:
             for dw0 in dwList:
-                theta, phi, dw, A, fval = ADF_fit_analytic(_xm, _ym, _zm, _pm, rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, obs_altitude, p_sigma_masked)
+                theta, phi, dw, A, fval = ADF_fit_analytic(_xm, _ym, _zm, _pm, rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, obs_altitude, p_sigma_masked, free_wc=False)
                 if fval < fmin:
                     fmin = fval
                     rec_theta = theta
@@ -690,9 +692,10 @@ def recons_direction_swf_adf(x, y, z, t, p, init_input, obs_altitude, p_sigma=No
                     rec_dw = dw
                     rec_A = A
 
+    rec_wc_fitted = False
     # 网格只给点估计; 在最佳点跑一次 ADF_fit 取误差(顺便再精化一步), 保持返回签名不变。
     if np.isfinite(rec_theta):
-        _th, _ph, _dw, _A, _fv, _te, _pe, _de, _ae, rec_wc, rec_wc_err = ADF_fit(
+        _th, _ph, _dw, _A, _fv, _te, _pe, _de, _ae, rec_wc, rec_wc_err, rec_wc_fitted = ADF_fit(
             _xm, _ym, _zm, _pm, rec_x_xmax, rec_y_xmax, rec_z_xmax,
             rec_theta, rec_phi, rec_dw, rec_A, obs_altitude, p_sigma_masked,
             free_wc=free_wc)
@@ -713,7 +716,7 @@ def recons_direction_swf_adf(x, y, z, t, p, init_input, obs_altitude, p_sigma=No
 
         for theta0 in thetalist: # 网格搜索最佳方向, 固定 dw, A 解析消去
             for phi0 in philist:
-                theta, phi, dw, A, fval = ADF_fit_analytic_fixdw(x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)], rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, obs_altitude, p_sigma_masked)
+                theta, phi, dw, A, fval = ADF_fit_analytic_fixdw(x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)], rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, obs_altitude, p_sigma_masked, free_wc=False)
                 if fval < fmin_fixdw:
                     fmin_fixdw = fval
                     rec_theta = theta
@@ -722,7 +725,7 @@ def recons_direction_swf_adf(x, y, z, t, p, init_input, obs_altitude, p_sigma=No
                     rec_A = A
 
         # 固定 dw 的网格同样只给点估计: 在最佳点跑一次 ADF_fit_fixdw 取误差
-        _t, _p, _d, _a, _fv, rec_theta_err, rec_phi_err, _de, rec_A_err, rec_wc, rec_wc_err = ADF_fit_fixdw(
+        _t, _p, _d, _a, _fv, rec_theta_err, rec_phi_err, _de, rec_A_err, rec_wc, rec_wc_err, rec_wc_fitted = ADF_fit_fixdw(
             x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)],
             rec_x_xmax, rec_y_xmax, rec_z_xmax, rec_theta, rec_phi, dw0, rec_A,
             obs_altitude, p_sigma_masked, free_wc=free_wc)
@@ -742,7 +745,7 @@ def recons_direction_swf_adf(x, y, z, t, p, init_input, obs_altitude, p_sigma=No
     if np.isfinite(wc_adf):
         logger.info(f"Fitted wc: {wc_adf} (err {rec_wc_err}) rec_dw: {rec_dw}")
     
-    return DirectionTuple((zenith_ini, azimuth_ini, chi2Plane, rec_x_xmax, rec_y_xmax, rec_z_xmax, chi2Sph / (len(x) - 3), rec_theta, rec_phi, rec_dw, rec_A, fmin / (len(p[~np.isnan(p)]) - (3 if rec_dw_fixed else 4)), np.asarray(wc_adf).reshape(-1)[0], rec_theta_err, rec_phi_err, rec_dw_err, rec_A_err, rec_x_xmax_err, rec_y_xmax_err, rec_z_xmax_err,), dw_fixed = rec_dw_fixed) # wc_adf 兼容写法(标量/单元素数组都可)
+    return DirectionTuple((zenith_ini, azimuth_ini, chi2Plane, rec_x_xmax, rec_y_xmax, rec_z_xmax, chi2Sph / (len(x) - 3), rec_theta, rec_phi, rec_dw, rec_A, fmin / (len(p[~np.isnan(p)]) - ((3 if rec_dw_fixed else 4) + (1 if rec_wc_fitted else 0))), np.asarray(wc_adf).reshape(-1)[0], rec_theta_err, rec_phi_err, rec_dw_err, rec_A_err, rec_x_xmax_err, rec_y_xmax_err, rec_z_xmax_err,), dw_fixed = rec_dw_fixed, wc_fitted = rec_wc_fitted) # wc_adf 兼容写法(标量/单元素数组都可)
 
 def f_Che(par, omega_):
     """
@@ -1044,6 +1047,23 @@ def recons_direction(x, y, z, t, p, init_angles, obs_altitude, p_sigma = None,
 # （reconstruction_candidate/reconstruction_candidate.md 讲的是旧模块自己的同名函数）。
 recons_angle = recons_direction_swf_adf
 
+def _free_wc_wins(chi2_fixed, dof_fixed, chi2_free, dof_free):
+    """自由 wc 臂是否严格优于固定 wc 臂（按约化 chi2 比较）。
+
+    dof 用各自参数个数：``amp="free"`` 下固定臂 4、自由臂 5（``fix_dw`` 时 3、4）。
+    任何一侧非有限值或 dof<=0 时保守回退（返回 False）。
+    """
+    try:
+        chi2_fixed, chi2_free = float(chi2_fixed), float(chi2_free)
+    except (TypeError, ValueError):
+        return False
+    if not (np.isfinite(chi2_fixed) and np.isfinite(chi2_free)):
+        return False
+    if dof_fixed <= 0 or dof_free <= 0:
+        return False
+    return chi2_free / dof_free < chi2_fixed / dof_fixed
+
+
 def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
                 dw0 = 1.0, A0 = None, ant_p_sigma = None,
                 amp = "free", fix_dw = False, free_wc = True):
@@ -1063,8 +1083,9 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
                     (构造 :class:`ADF` 时算出)，边界 ``[0.5·wc0, 2·wc0]``（模块常量 ``_ADF_WC_UPPER_FACTOR``）；
                     False 时冻结在初值（等价于旧行为里那条"天线 ≤50"的分支）。
 
-    返回 ``(theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err, wc, wc_err)``;
-    ``free_wc=False`` 时 ``wc_err`` 为 NaN（"被固定"不是"误差为零"）；
+    返回 ``(theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err, wc, wc_err, wc_fitted)``;
+    ``free_wc=True`` 走两段（先固定 wc 求兜底解，再以它为起点解放 wc，约化 chi2 严格更优才采纳）；
+    未采纳或 ``free_wc=False`` 时 ``wc`` 为 ``arccos(1/n)``、``wc_err`` 为 NaN、``wc_fitted`` 为 False；
     ``amp="profiled"`` 时四个误差均为 NaN (``fix_dw`` 时 ``dw_err`` 也是 NaN ——
     "参数被固定"不是"误差为零"，调用方要判断固定与否请看自己传的 ``fix_dw``)。
     """
@@ -1095,7 +1116,7 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
         fval, a_best = _adf_chi2_profiled(x, y, z, ant_p, xs, ys, zs, obs_altitude,
                                           ant_p_sigma, theta, phi, dw, wc_fit)
         return (theta, phi, dw, a_best, fval,
-                np.nan, np.nan, np.nan, np.nan, wc_fit, np.nan)
+                np.nan, np.nan, np.nan, np.nan, wc_fit, np.nan, False)
 
     # ---- amp == "free" (旧 ADF_fit / ADF_fit_fixdw 的行为, 逐行等价) ----
     if A0 is None:
@@ -1104,25 +1125,59 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
     wc0 = float(adf.wc)
     wc_lo = max(_ADF_WC_LOWER_FACTOR * wc0, 1e-4)
     wc_hi = _ADF_WC_UPPER_FACTOR * wc0
-    m = iminuit.Minuit(
-        adf,
-        theta = theta0, phi = phi0, dw = dw0, A = A0, B = 0.01, rc = 1, wc = wc0,
+
+    n_used = int(np.count_nonzero(~np.isnan(np.asarray(ant_p, dtype=float))))
+    # 参数个数: θ, φ, A 恒拟合; dw 看 fix_dw; wc 看这一臂是否解放
+    dof_base = n_used - (3 if fix_dw else 4)
+
+    def _run(wc_free, start_theta, start_phi, start_dw, start_A):
+        m = iminuit.Minuit(
+            adf,
+            theta = start_theta, phi = start_phi, dw = start_dw, A = start_A,
+            B = 0.01, rc = 1, wc = wc0,
+        )
+        m.limits = (
+            [theta0 - 0.8, theta0 + 0.8],
+            [phi0 - 0.8, phi0 + 0.8],
+            [0.01, 5],
+            [A0 / 2, A0 * 1e3], [0, 0.01], [0, 1], [wc_lo, wc_hi],
+        )
+        m.fixed = (False, False, bool(fix_dw), False, True, True, not wc_free)   # B / rc 恒固定
+        m.errordef = 1
+        m.tol = 1e-4
+        m.migrad()
+        m.hesse()
+        return dict(
+            theta = float(m.values["theta"]), theta_err = m.errors["theta"],
+            phi = float(m.values["phi"]), phi_err = m.errors["phi"],
+            dw = float(m.values["dw"]), dw_err = (np.nan if fix_dw else m.errors["dw"]),
+            A = float(m.values["A"]), A_err = m.errors["A"],
+            wc = float(m.values["wc"]), wc_err = (np.nan if not wc_free else m.errors["wc"]),
+            fval = float(m.fval),
+        )
+
+    # 第一段: wc 固定在 arccos(1/n)，得到兜底解，同时作为第二段的起点
+    s1 = _run(False, theta0, phi0, dw0, A0)
+    if not free_wc:
+        return (s1["theta"], s1["phi"], s1["dw"], s1["A"], s1["fval"],
+                s1["theta_err"], s1["phi_err"], s1["dw_err"], s1["A_err"],
+                s1["wc"], np.nan, False)
+
+    # 第二段: 以 S1 为起点解放 wc；只在约化 chi2 严格更优时采纳
+    s2 = _run(True, s1["theta"], s1["phi"], s1["dw"], s1["A"])
+    if _free_wc_wins(s1["fval"], dof_base, s2["fval"], dof_base - 1):
+        logger.info(
+            f"free wc adopted: red chi2 {s1['fval']/max(dof_base,1):.4f} -> "
+            f"{s2['fval']/max(dof_base-1,1):.4f} (wc {s1['wc']:.5f} -> {s2['wc']:.5f})"
+        )
+        return (s2["theta"], s2["phi"], s2["dw"], s2["A"], s2["fval"],
+                s2["theta_err"], s2["phi_err"], s2["dw_err"], s2["A_err"],
+                s2["wc"], s2["wc_err"], True)
+
+    logger.info(
+        f"free wc rejected: red chi2 {s1['fval']/max(dof_base,1):.4f} vs "
+        f"{s2['fval']/max(dof_base-1,1):.4f}; keeping wc={s1['wc']:.5f}"
     )
-    m.limits = (
-        [theta0 - 0.8, theta0 + 0.8],
-        [phi0 - 0.8, phi0 + 0.8],
-        [0.01, 5],
-        [A0 / 2, A0 * 1e3], [0, 0.01], [0, 1], [wc_lo, wc_hi],
-    )
-    m.fixed = (False, False, bool(fix_dw), False, True, True, not free_wc)   # B / rc 恒固定
-    m.errordef = 1
-    m.tol = 1e-4
-    m.migrad()
-    m.hesse()
-    theta, theta_err = m.values["theta"], m.errors["theta"]
-    phi, phi_err = m.values["phi"], m.errors["phi"]
-    dw, dw_err = m.values["dw"], (np.nan if fix_dw else m.errors["dw"])
-    A, A_err = m.values["A"], m.errors["A"]
-    wc_fit = float(m.values["wc"])
-    wc_err = np.nan if not free_wc else m.errors["wc"]
-    return theta, phi, dw, A, m.fval, theta_err, phi_err, dw_err, A_err, wc_fit, wc_err
+    return (s1["theta"], s1["phi"], s1["dw"], s1["A"], s1["fval"],
+            s1["theta_err"], s1["phi_err"], s1["dw_err"], s1["A_err"],
+            s1["wc"], np.nan, False)

@@ -272,41 +272,55 @@ def test_adf_chi2_is_pure_and_does_not_move_wc():
     assert float(adf.wc) == wc_before
 
 
-def test_adf_free_wc_is_finite_and_does_not_worsen_the_fit():
-    """自由 wc 给出有限值与有限误差；拟合质量不因多一个参数而变差。
-
-    注意：在这条合成环上 wc 并不能恢复到真值（实测 0.0141 vs 真值 0.0209，偏 33%），
-    因为它与自由 dw 强退耦不开——两者交换即可保持同一个 χ²。所以这里不断言恢复精度，
-    只钉住"有值、有误差、不变差"这三件可判的事实。
-    """
+def test_adf_two_stage_never_loses_to_fixed_wc():
+    """两段法保证: 自由臂的 chi2 不高于固定臂; 未采纳时按"固定"语义返回。"""
     x, y, z, p, (xs, ys, zs) = _ring_case()
-    free = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, 1.0, 0.0, free_wc=True)
-    fixed = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, 1.0, 0.0, free_wc=False)
-    assert np.isfinite(free[9]) and np.isfinite(free[10]) and free[10] > 0, free[9:]
-    # 多一个参数不会让极小值明显变差（优化器路径差异允许 1e-3 相对量）
-    assert free[4] <= fixed[4] * (1 + 1e-3), (free[4], fixed[4])
+    A0 = float(np.max(p))
+    free = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, A0, 0.0, free_wc=True)
+    fixed = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, A0, 0.0, free_wc=False)
+
+    assert free[4] <= fixed[4] * (1 + 1e-9), (free[4], fixed[4])
+    if free[11]:                     # 采纳: wc 有值与误差
+        assert np.isfinite(free[10]) and free[10] > 0, free[9:]
+    else:                            # 回退: wc 保持初值, 误差按"未拟合"给 NaN
+        assert free[9] == pytest.approx(fixed[9], rel=0, abs=1e-15)
+        assert np.isnan(free[10])
 
 
-def test_adf_fixed_wc_returns_initial_value_and_nan_error():
-    """free_wc=False：wc 冻结在 arccos(1/n)，误差按"被固定"约定给 NaN。"""
+def test_adf_adopts_free_wc_when_the_rule_says_so(monkeypatch):
+    """采纳分支的接线: 规则为真时返回自由臂的解与 hesse 误差, 并标记 wc_fitted。"""
     x, y, z, p, (xs, ys, zs) = _ring_case()
-    r = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, 1.0, 0.0, free_wc=False)
-    assert abs(r[9] - float(rf.ADF(x, y, z, p, xs, ys, zs, 0.0).wc)) < 1e-12
-    assert np.isnan(r[10])
+    A0 = float(np.max(p))
+    monkeypatch.setattr(rf, "_free_wc_wins", lambda *a, **k: True)
+    r = rf.ADF_fit(x, y, z, p, xs, ys, zs, 24.5, 0.3, 1.0, A0, 0.0, free_wc=True)
+    assert r[11] is True
+    assert np.isfinite(r[9]) and np.isfinite(r[10]) and r[10] > 0, r[9:]
 
 
-def test_direction_tuple_wc_is_the_fitted_value():
-    """20 元组第 12 位随拟合变化，而不是 arccos(1/n) 初值。
+def test_free_wc_wins_rule():
+    """择优函数: 只有自由度归一后严格更优才采纳; 非法输入一律回退。"""
+    assert rf._free_wc_wins(100.0, 96, 90.0, 95) is True
+    assert rf._free_wc_wins(100.0, 96, 100.0, 95) is False       # 原始 chi2 相同 -> 归一后更差
+    assert rf._free_wc_wins(100.0, 96, 130.0, 95) is False
+    assert rf._free_wc_wins(float("nan"), 96, 90.0, 95) is False
+    assert rf._free_wc_wins(100.0, 0, 90.0, 95) is False
 
-    这条几何里拟合把它压到下限附近，与初值（约 0.0245 rad）明显不同；若实现退回
-    "重构造 ADF 取 self.wc"（即初值或其启发式），这条会失败。
-    """
+
+def test_direction_tuple_reports_whether_wc_was_fitted():
+    """20 元组带 wc_fitted 属性, 且 wc 与它的语义一致（拟合值 vs 初值）。"""
     x, y, z, p, (xs, ys, zs) = _ring_case()
     t = np.sqrt((x - xs) ** 2 + (y - ys) ** 2 + (z - zs) ** 2) / rf.c
     wc_init = float(rf.ADF(x, y, z, p, xs, ys, zs, 0.0).wc)
     res = rf.recons_direction_swf_adf(x, y, z, t, p, (24.0, 0.0, 1.0), 0.0)
-    assert np.isfinite(res[12])
-    assert abs(res[12] - wc_init) > 1e-3, (res[12], wc_init)
+
+    assert hasattr(res, "wc_fitted")
+    if res.wc_fitted:
+        assert np.isfinite(res[12])
+    else:
+        # 事件内的掩码/几何有微小差别, 初值只要求同量级一致
+        assert abs(res[12] - wc_init) < 0.01 * wc_init, (res[12], wc_init)
+    # 默认构造的元组按"未拟合"处理
+    assert rf.DirectionTuple(tuple(range(20))).wc_fitted is False
 
 
 def test_adf_real_geometry_wc_is_not_identifiable():
