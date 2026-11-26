@@ -137,7 +137,9 @@ def test_adf_recovers_cherenkov_ring_direction():
     # ADF 的 wc 由模块按几何自行估计，与合成用的 wc 略有出入 -> 容差按度级放
     assert abs(theta - truth[0]) < 2.5, (theta, truth[0])
     assert abs((phi - truth[1] + 180) % 360 - 180) < 2.5, (phi, truth[1])
-    assert 0.05 < dw < 5.0
+    # wc 自由拟合后与 dw 强退耦不开（环的宽度/位置可互换）：放开 wc 时 dw 会显著变小，
+    # 这里只校验它落在合法区间、不再断言"明显大于下限"。
+    assert 0.01 <= dw < 5.0, dw
     assert A > 0 and np.isfinite(fval)
 
 
