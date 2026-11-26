@@ -1047,21 +1047,26 @@ def recons_direction(x, y, z, t, p, init_angles, obs_altitude, p_sigma = None,
 # （reconstruction_candidate/reconstruction_candidate.md 讲的是旧模块自己的同名函数）。
 recons_angle = recons_direction_swf_adf
 
-def _free_wc_wins(chi2_fixed, dof_fixed, chi2_free, dof_free):
-    """自由 wc 臂是否严格优于固定 wc 臂（按约化 chi2 比较）。
+def _reduced_chi2(chi2, n_used, n_params):
+    """单条分支的约化 chi2 = chi2 / (n_used - n_params)。dof<=0 时返回 inf。"""
+    dof = int(n_used) - int(n_params)
+    if dof <= 0:
+        return float("inf")
+    return float(chi2) / dof
 
-    dof 用各自参数个数：``amp="free"`` 下固定臂 4、自由臂 5（``fix_dw`` 时 3、4）。
-    任何一侧非有限值或 dof<=0 时保守回退（返回 False）。
+
+def _free_wc_wins(red_fixed, red_free):
+    """自由 wc 臂是否严格优于固定 wc 臂。
+
+    两条分支**各用自己参数个数的 dof** 算约化 chi2，再比这两个约化值：
+    固定臂参数 = θ/φ/A (+dw)，自由臂再 +1（wc）。因此自由臂必须把多出来的
+    那一个自由度"赚回来"才能被采纳；相等或更差都回退。
+    任何一侧非有限值（含 NaN）时保守回退。
     """
-    try:
-        chi2_fixed, chi2_free = float(chi2_fixed), float(chi2_free)
-    except (TypeError, ValueError):
+    red_fixed, red_free = float(red_fixed), float(red_free)
+    if not (np.isfinite(red_fixed) and np.isfinite(red_free)):
         return False
-    if not (np.isfinite(chi2_fixed) and np.isfinite(chi2_free)):
-        return False
-    if dof_fixed <= 0 or dof_free <= 0:
-        return False
-    return chi2_free / dof_free < chi2_fixed / dof_fixed
+    return red_free < red_fixed
 
 
 def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
@@ -1127,8 +1132,7 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
     wc_hi = _ADF_WC_UPPER_FACTOR * wc0
 
     n_used = int(np.count_nonzero(~np.isnan(np.asarray(ant_p, dtype=float))))
-    # 参数个数: θ, φ, A 恒拟合; dw 看 fix_dw; wc 看这一臂是否解放
-    dof_base = n_used - (3 if fix_dw else 4)
+    # 参数个数: θ, φ, A 恒拟合; dw 看 fix_dw; wc 只有自由臂才计 1 个
 
     def _run(wc_free, start_theta, start_phi, start_dw, start_A):
         m = iminuit.Minuit(
@@ -1165,18 +1169,21 @@ def _adf_minuit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, obs_altitude,
 
     # 第二段: 以 S1 为起点解放 wc；只在约化 chi2 严格更优时采纳
     s2 = _run(True, s1["theta"], s1["phi"], s1["dw"], s1["A"])
-    if _free_wc_wins(s1["fval"], dof_base, s2["fval"], dof_base - 1):
+    # 两条分支各自的约化 chi2（各自 dof），再比这两个值
+    red_fixed = _reduced_chi2(s1["fval"], n_used, 4 if not fix_dw else 3)
+    red_free = _reduced_chi2(s2["fval"], n_used, 5 if not fix_dw else 4)
+    if _free_wc_wins(red_fixed, red_free):
         logger.info(
-            f"free wc adopted: red chi2 {s1['fval']/max(dof_base,1):.4f} -> "
-            f"{s2['fval']/max(dof_base-1,1):.4f} (wc {s1['wc']:.5f} -> {s2['wc']:.5f})"
+            f"free wc adopted: red chi2 {red_fixed:.4f} -> {red_free:.4f} "
+            f"(wc {s1['wc']:.5f} -> {s2['wc']:.5f})"
         )
         return (s2["theta"], s2["phi"], s2["dw"], s2["A"], s2["fval"],
                 s2["theta_err"], s2["phi_err"], s2["dw_err"], s2["A_err"],
                 s2["wc"], s2["wc_err"], True)
 
     logger.info(
-        f"free wc rejected: red chi2 {s1['fval']/max(dof_base,1):.4f} vs "
-        f"{s2['fval']/max(dof_base-1,1):.4f}; keeping wc={s1['wc']:.5f}"
+        f"free wc rejected: red chi2 {red_fixed:.4f} vs {red_free:.4f}; "
+        f"keeping wc={s1['wc']:.5f}"
     )
     return (s1["theta"], s1["phi"], s1["dw"], s1["A"], s1["fval"],
             s1["theta_err"], s1["phi_err"], s1["dw_err"], s1["A_err"],

@@ -297,13 +297,29 @@ def test_adf_adopts_free_wc_when_the_rule_says_so(monkeypatch):
     assert np.isfinite(r[9]) and np.isfinite(r[10]) and r[10] > 0, r[9:]
 
 
+def test_reduced_chi2_per_branch():
+    """每条分支各用自己的 dof: chi2/(n_used - n_params)；dof<=0 视为 inf。"""
+    assert rf._reduced_chi2(100.0, 96, 4) == pytest.approx(100.0 / 92)
+    assert rf._reduced_chi2(100.0, 96, 5) == pytest.approx(100.0 / 91)
+    assert rf._reduced_chi2(100.0, 4, 4) == float("inf")
+
+
 def test_free_wc_wins_rule():
-    """择优函数: 只有自由度归一后严格更优才采纳; 非法输入一律回退。"""
-    assert rf._free_wc_wins(100.0, 96, 90.0, 95) is True
-    assert rf._free_wc_wins(100.0, 96, 100.0, 95) is False       # 原始 chi2 相同 -> 归一后更差
-    assert rf._free_wc_wins(100.0, 96, 130.0, 95) is False
-    assert rf._free_wc_wins(float("nan"), 96, 90.0, 95) is False
-    assert rf._free_wc_wins(100.0, 0, 90.0, 95) is False
+    """两个分支的 reduced chi2 比较: 严格更小才采纳, 相等/更差/NaN 都回退。"""
+    assert rf._free_wc_wins(1.10, 1.05) is True
+    assert rf._free_wc_wins(1.05, 1.05) is False          # 相等 -> 回退
+    assert rf._free_wc_wins(1.05, 1.10) is False
+    assert rf._free_wc_wins(float("nan"), 1.0) is False
+    assert rf._free_wc_wins(1.0, float("inf")) is False
+
+    # 同一 n 下: 原始 chi2 相同但自由臂多占一个自由度 -> 它的 reduced chi2 更大 -> 回退
+    n = 96
+    red_f = rf._reduced_chi2(100.0, n, 4)
+    red_g = rf._reduced_chi2(100.0, n, 5)
+    assert rf._free_wc_wins(red_f, red_g) is False
+    # 同一 n 下自由臂 chi2 要降 ~2% 才赚得回那 1 个自由度
+    red_g2 = rf._reduced_chi2(100.0 * 0.98, n, 5)
+    assert rf._free_wc_wins(red_f, red_g2) is True
 
 
 def test_direction_tuple_reports_whether_wc_was_fitted():
