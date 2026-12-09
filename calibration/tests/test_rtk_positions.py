@@ -125,3 +125,25 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
 
 def test_position_yaml_path_suffix():
     assert rp.position_yaml_path("a/Trigger_x.yaml") == "a/Trigger_x_position.yaml"
+
+
+def test_calibration_preserves_scalar_time_values(tmp_path):
+    """apply_calibration 必须保持 {du: t} 的标量形状（写成 [t] 会让匹配阶段 TypeError）。"""
+    from datetime import datetime, timezone
+
+    import time_position_offset as tpo
+
+    gps = int(datetime(2026, 7, 24, 13, 10, tzinfo=timezone.utc).timestamp())
+    src = tmp_path / "ev.yaml"
+    yaml.dump({"1": {"gps_time": gps, "du_id": ["103"],
+                     "time": {"103": 1000}}}, open(src, "w"))
+    det_pos = tmp_path / "pos.txt"
+    det_pos.write_text("103 0.0 0.0 0.0\n")
+
+    out_yaml, _out_pos, _stats = tpo.apply_calibration(
+        str(src), str(det_pos), tpo.DEFAULT_OFFSET_CSV)
+    payload = yaml.safe_load(open(out_yaml))
+
+    value = payload["1"]["time"]["103"]
+    assert isinstance(value, int), f"标量被写成 {type(value).__name__}"
+    assert value != 1000          # 该窗口对 DU 103 有 -11.3 ns 偏移

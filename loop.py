@@ -454,6 +454,16 @@ def matching_yaml_path(
     return str(out_dir / (file_name + ".yaml"))
 
 
+def default_position_anchor() -> str:
+    """The precise layout table used to associate DU ids with RTK points."""
+    return str(Path(__file__).resolve().parent / "position" / "_gp65_rtksort_DU7_1029.txt")
+
+
+def position_table_path(source_yaml: str) -> str:
+    """``<stem>.yaml`` -> ``<stem>_position.txt`` (the ``--det-pos`` table)."""
+    return source_yaml.replace(".yaml", "_position.txt")
+
+
 def make_position_command(
     file_path: str,
     date: str,
@@ -463,12 +473,14 @@ def make_position_command(
     reader: str = "trigger",
     csv_path: str | None = None,
     frame: str = "new_cs",
+    anchor: str | None = None,
 ) -> list[str]:
     """Construct the command that turns du_gps into du_xyz (``<stem>_position.yaml``).
 
-    Input is the YAML the read stage just wrote; output sits next to it with the
-    ``_position`` suffix. The file is an extra artifact — main.py keeps consuming
-    the original YAML, so a failure here never blocks the pipeline.
+    Also writes ``<stem>_position.txt`` (``ID x y z``, the ``du7`` convention) so the
+    main chain can consume RTK coordinates through ``--det-pos``. ``anchor`` is the
+    precise table used to pick the RTK point per DU (the board GPS alone is too
+    coarse to tell neighbouring antennas apart).
     """
     source = matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
     cmd = [
@@ -479,7 +491,13 @@ def make_position_command(
         frame,
         "--output",
         source.replace(".yaml", "_position.yaml"),
+        "--pos-table",
+        position_table_path(source),
+        "--pos-convention",
+        "du7",
     ]
+    if anchor:
+        cmd += ["--anchor", anchor]
     if csv_path:
         cmd += ["--csv", csv_path]
     return cmd
@@ -504,6 +522,7 @@ def make_main_command(
     """Construct the command for: python main.py Reco_Dir/yyyy/mm/dd/Trigger_xxx.yaml yyyy-mm-dd --out-dir-base"""
 
     matching_file = matching_yaml_path(file_path, date, out_dir_base, with_signal, channel)
+    file_name = os.path.basename(file_path).replace(".root", "")
 
     cmd = [
         sys.executable,
@@ -702,27 +721,37 @@ def process_date(task: TaskSpec) -> TaskResult:
                     return (file_path, 2)
 
     # ── readroot 之后: du_gps -> du_xyz, 写出 <stem>_position.yaml ──────────
+    # 主链的坐标来源: 显式 --det-pos 优先, 否则用本步生成的 RTK 坐标表
+    rtk_table = position_table_path(
+        matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
+    )
+    det_pos_for_main = det_pos
     if task.skip_position:
         logger.info(f"Skipping rtk_positions for {file_path} (--skip-position)")
     else:
         position_cmd = make_position_command(
-            file_path, date, out_dir_base, with_signal, channel, reader
+            file_path, date, out_dir_base, with_signal, channel, reader,
+            anchor=det_pos or default_position_anchor(),
         )
         logger.info(f"{' '.join(position_cmd)}")
         if do_run:
             try:
                 p = subprocess.run(position_cmd, check=False)
                 if p.returncode != 0:
-                    # 额外产物: 失败只告警, 不阻断 main.py
+                    # 坐标表是主链输入: 失败时回落到 main.py 自己的默认表
                     logger.warning(
                         f"rtk_positions failed for {file_path} with exit {p.returncode}; "
-                        "continuing without _position.yaml"
+                        "falling back to main.py's default --det-pos"
                     )
             except FileNotFoundError:
                 logger.warning(
                     f"Executable not found when running: {position_cmd[0]}; "
-                    "continuing without _position.yaml"
+                    "falling back to main.py's default --det-pos"
                 )
+        # 预览(do_run=False)时也按"会生成"来打印, 保证 dry-run 与真实执行一致
+        if det_pos_for_main is None and (not do_run or os.path.exists(rtk_table)):
+            det_pos_for_main = rtk_table
+            logger.info(f"main.py will use RTK coordinates: {rtk_table}")
 
     if only_read:
         logger.info(f"Skipping main.py for {file_path} (only-read)")
@@ -736,7 +765,7 @@ def process_date(task: TaskSpec) -> TaskResult:
             skip_matching,
             skip_fingerprint,
             force_recompute,
-            det_pos,
+            det_pos_for_main,
             min_detectors=min_detectors,
             skip_footprint=skip_footprint,
             skip_ringcut=skip_ringcut,
