@@ -1,12 +1,12 @@
-"""用 YAML 里的逐天线 GPS 坐标, 就近取 RTK 表里该天线的 X/Y/Z。
+"""用 YAML 里的逐天线 GPS 坐标选 RTK 记录, 坐标原样取该记录里的 X/Y/Z。
 
 YAML 由 ``readroot`` 写出 (``du_gps = {du_id: [lat_deg, lon_deg, alt_m]}``, 见
 ``readroot/common.py``); RTK 表是本目录的 ``GRAND_GP65_RTK_positions_with13.csv``
 (前两行是"参考系分组标签 + 列名"), 每个点给三套坐标
 ``X_North_m, Y_East_m, Z_Height_m``: ``new_cs`` / ``unit_one`` / ``gps_center``。
 
-匹配只做**最近邻**: 按水平 GPS 距离取最接近的 RTK 点, 不要求一一对应(不同 DU 可以落到
-同一个点, 也不必每个 RTK 点都被用到)。
+匹配只做**最近邻**: 按水平 GPS 距离取最接近的 RTK 记录, 不要求一一对应(不同 DU 可以落到
+同一条记录, 也不必每条记录都被用到)。写进 ``du_xyz`` 的数值就是该记录的列值, 不做旋转。
 
 用法::
 
@@ -165,22 +165,13 @@ def position_yaml_path(yaml_path: str) -> str:
     return yaml_path.replace(".yaml", "_position.yaml")
 
 
-#: 主链(main.py)默认表 ``position/_gp65_rtksort_DU7_1029.txt`` 的坐标约定:
-#: RTK ``new_cs`` 绕原点旋转 (-y, x)。实测 46 个重合点: 旋转后中位 59.7 m,
-#: 不旋转 2155 m —— 差 90°, 不是同一个阵列。
-DU7_ROTATION = lambda x, y: (-y, x)
-
-
 def write_position_yaml(source, output: Optional[str] = None,
-                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
-                        convention: str = "du7") -> str:
-    """把最近邻得到的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
+                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs") -> str:
+    """把每个 DU 的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
 
     ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致),
-    坐标按 ``convention`` 转到主链约定(默认 ``du7`` = :data:`DU7_ROTATION`), ``main.py
-    --det-pos-from-yaml`` 直接用它。``convention="new_cs"`` 保持 RTK 原始 frame。
-    默认约定只对 GP65 表成立: 传了自定义 ``csv_path`` 又用默认约定会告警。
-    输出默认写到 ``<source>_position.yaml``; 原文件不动。
+    数值**原样取自 CSV 记录**的 ``frame`` 列(默认 ``new_cs``), 不做旋转或平移;
+    ``main.py --det-pos-from-yaml`` 直接用它。输出默认写到 ``<source>_position.yaml``。
     """
     if isinstance(source, (str, os.PathLike)):
         with open(os.fspath(source)) as handle:
@@ -194,18 +185,7 @@ def write_position_yaml(source, output: Optional[str] = None,
             raise ValueError("source 是 dict 时必须显式给 output")
         output = position_yaml_path(os.fspath(source))
 
-    if convention not in ("du7", "new_cs"):
-        raise ValueError(f"convention 必须是 'du7' 或 'new_cs', 收到 {convention!r}")
-    if convention == "du7" and os.path.abspath(os.fspath(csv_path)) != os.path.abspath(DEFAULT_RTK_CSV):
-        logger.warning(
-            f"write_position_yaml: 自定义 RTK 表 {csv_path} 仍按 GP65 的 (-y, x) 约定输出; "
-            "如果该表不是 GP65 布局, 请传 convention='new_cs'"
-        )
-
     xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame)
-    if convention == "du7":
-        for du_id, (x, y, z) in list(xyz.items()):
-            xyz[du_id] = (*DU7_ROTATION(x, y), z)
     for payload in data.values():
         if not isinstance(payload, dict):
             continue

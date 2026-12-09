@@ -35,7 +35,7 @@ Stage table (functions inside `main.py` `main()`):
 | 0b | calibration (trigger only) | `apply_calibration` inside `main()` | `*.toffset.yaml`, `*.toffset.txt` |
 | 1 | causality matching | `run_matching_stage` | `_matched.yaml` |
 | 2 | fingerprint | `run_fingerprint_stage` | `_matched_fingerprint.yaml` |
-| 2b | rtk positions (loop.py only, after the read stage) | `calibration/rtk_positions.py` | `<stem>_position.yaml` (`du_xyz` per DU, rotated to the `(-y, x)` main-chain frame) |
+| 2b | rtk positions (loop.py only, after the read stage) | `calibration/rtk_positions.py` | `<stem>_position.yaml` (`du_xyz` per DU, values copied verbatim from the `new_cs` columns of `calibration/GRAND_GP65_RTK_positions_with13.csv`; no rotation) |
 | 2c | time calibration (loop.py only) | `calibration/time_calibration.py` | `<stem>_toffset.yaml` (`time` calibrated from each event's `datetime`); `main.py` consumes it with `--skip-offset` + `--det-pos-from-yaml`, so offsets are applied once |
 | 3 | PWM + PWF refine | `run_pwm_stage` | `_PWM.yaml` |
 | 4 | footprint + ring cut (memory only) | `apply_customized_cuts` | diagnostics CSV/PNG |
