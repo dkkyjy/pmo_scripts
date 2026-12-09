@@ -174,3 +174,42 @@ def test_main_derives_layout_table_from_position_yaml(tmp_path):
     plain = tmp_path / "plain.yaml"
     yaml.dump({"1": {"du_id": ["103"]}}, open(plain, "w"))
     assert M._det_pos_table_from_yaml(str(plain)) is None
+
+
+def test_readers_accept_path_objects(tmp_path):
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    src = tmp_path / "x.yaml"
+    yaml.dump({"1": {"du_id": ["1"], "du_gps": {"1": [40.001, 94.0, 1205.0]}}}, open(src, "w"))
+
+    gps = rp.read_yaml_du_gps(src)                       # Path, 不是 str
+    assert gps == {1: (40.001, 94.0, 1205.0)}
+    out = rp.write_position_yaml(src, tmp_path / "x_position.yaml", csv_path)   # Path 输出
+    assert yaml.safe_load(open(out))["1"]["du_xyz"] == {"1": [-11.0, 10.0, 12.0]}
+
+
+def test_convention_new_cs_skips_the_du7_rotation(tmp_path):
+    """convention='new_cs' 说明自定义表不是 GP65 布局, 不能再套 (-y, x)。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    src = tmp_path / "x.yaml"
+    yaml.dump({"1": {"du_id": ["1"], "du_gps": {"1": [40.001, 94.0, 1205.0]}}}, open(src, "w"))
+
+    out = rp.write_position_yaml(src, tmp_path / "x_new.yaml", csv_path, convention="new_cs")
+    assert yaml.safe_load(open(out))["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0]}
+
+    with pytest.raises(ValueError, match="convention"):
+        rp.write_position_yaml(src, tmp_path / "x_bad.yaml", csv_path, convention="du8")
+
+
+def test_small_anchor_falls_back_to_identity(tmp_path):
+    """anchor 与 YAML 公共 DU <3 时无法判定轴向, 按 identity 处理并告警。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    src = tmp_path / "x.yaml"
+    yaml.dump({"1": {"du_gps": {"1": [40.001, 94.0, 1205.0], "2": [40.002, 94.0, 1210.0]}}},
+              open(src, "w"))
+    anchor = tmp_path / "anchor.txt"
+    anchor.write_text("1 -11.0 10.0 12.0\n")             # 只有 1 个公共 DU
+
+    with_anchor = rp.du_xyz_from_rtk(src, csv_path=csv_path, anchor=str(anchor))
+    without = rp.du_xyz_from_rtk(src, csv_path=csv_path)      # 纯 GPS 选点
+    # 公共 DU 太少 -> anchor 被忽略, 结果与"没有 anchor"完全一致(不打乱坐标约定)
+    assert with_anchor == without

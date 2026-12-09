@@ -85,19 +85,32 @@ def load_rtk_table(csv_path: str = DEFAULT_RTK_CSV) -> List[dict]:
 
 def read_yaml_du_gps(source) -> Dict[int, Tuple[float, float, float]]:
     """从一个 matching YAML (路径或已加载的 dict) 收集 ``{du_id: (lat, lon, alt)}``。"""
-    data = yaml.safe_load(open(source)) if isinstance(source, str) else source
+    if isinstance(source, (str, os.PathLike)):
+        with open(os.fspath(source)) as handle:
+            data = yaml.safe_load(handle)
+    else:
+        data = source
     if not isinstance(data, dict):
         raise ValueError("YAML 顶层不是事件字典")
 
     gps: Dict[int, Tuple[float, float, float]] = {}
+    inconsistent = set()
     for payload in data.values():
         if not isinstance(payload, dict):
             continue
         for du, value in (payload.get("du_gps") or {}).items():
             try:
-                gps.setdefault(int(du), (float(value[0]), float(value[1]), float(value[2])))
+                current = (float(value[0]), float(value[1]), float(value[2]))
             except (TypeError, ValueError, IndexError):
                 continue
+            du_id = int(du)
+            if du_id in gps and gps[du_id] != current:
+                inconsistent.add(du_id)
+            else:
+                gps.setdefault(du_id, current)
+    if inconsistent:
+        logger.warning(f"{len(inconsistent)} 个 DU 的 GPS 在不同事件里不一致, 取首见值: "
+                       f"{sorted(inconsistent)[:10]}")
     if not gps:
         raise ValueError("YAML 里没有 du_gps（readroot 未写出，或输入本身不带 GPS）")
     return gps
@@ -182,7 +195,14 @@ def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_c
     if anchor is not None:
         anchor_all = load_xyz_table(anchor)
         anchor_xyz = {du: v for du, v in anchor_all.items() if du in gps}
-        if anchor_xyz:
+        if len(anchor_xyz) < 3:
+            # 公共 DU 太少判定不了轴向约定; 与其按未经验证的约定选点, 不如整批回落到 GPS
+            logger.warning(
+                f"anchor 与 YAML 只有 {len(anchor_xyz)} 个公共 DU, 不足以判定轴向约定; "
+                "忽略 anchor, 全部按 YAML 的 du_gps 选点"
+            )
+            anchor_xyz = {}
+        else:
             rotate = _ROTATIONS[_pick_rotation(anchor_xyz, table, frame)]
 
     def _nearest_xy(x: float, y: float) -> dict:
@@ -219,24 +239,39 @@ DU7_ROTATION = lambda x, y: (-y, x)
 
 def write_position_yaml(source, output: Optional[str] = None,
                         csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
-                        anchor: Optional[str] = None) -> str:
+                        anchor: Optional[str] = None, convention: str = "du7") -> str:
     """把最近邻得到的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
 
     ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致),
-    坐标已按 :data:`DU7_ROTATION` 转到主链约定 —— ``main.py --det-pos-from-yaml`` 直接用它。
+    坐标按 ``convention`` 转到主链约定(默认 ``du7`` = :data:`DU7_ROTATION`), ``main.py
+    --det-pos-from-yaml`` 直接用它。``convention="new_cs"`` 保持 RTK 原始 frame。
+    默认约定只对 GP65 表成立: 传了自定义 ``csv_path`` 又用默认约定会告警。
     输出默认写到 ``<source>_position.yaml``; 原文件不动。
     """
-    data = yaml.safe_load(open(source)) if isinstance(source, str) else dict(source)
+    if isinstance(source, (str, os.PathLike)):
+        with open(os.fspath(source)) as handle:
+            data = yaml.safe_load(handle)
+    else:
+        data = dict(source)
     if not isinstance(data, dict):
         raise ValueError("YAML 顶层不是事件字典")
     if output is None:
-        if not isinstance(source, str):
+        if not isinstance(source, (str, os.PathLike)):
             raise ValueError("source 是 dict 时必须显式给 output")
-        output = position_yaml_path(source)
+        output = position_yaml_path(os.fspath(source))
+
+    if convention not in ("du7", "new_cs"):
+        raise ValueError(f"convention 必须是 'du7' 或 'new_cs', 收到 {convention!r}")
+    if convention == "du7" and os.path.abspath(os.fspath(csv_path)) != os.path.abspath(DEFAULT_RTK_CSV):
+        logger.warning(
+            f"write_position_yaml: 自定义 RTK 表 {csv_path} 仍按 GP65 的 (-y, x) 约定输出; "
+            "如果该表不是 GP65 布局, 请传 convention='new_cs'"
+        )
 
     xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame, anchor=anchor)
-    for du_id, (x, y, z) in list(xyz.items()):
-        xyz[du_id] = (*DU7_ROTATION(x, y), z)
+    if convention == "du7":
+        for du_id, (x, y, z) in list(xyz.items()):
+            xyz[du_id] = (*DU7_ROTATION(x, y), z)
     for payload in data.values():
         if not isinstance(payload, dict):
             continue
@@ -248,7 +283,7 @@ def write_position_yaml(source, output: Optional[str] = None,
         if kept:
             payload["du_xyz"] = kept
 
-    with open(output, "w") as handle:
+    with open(os.fspath(output), "w") as handle:
         yaml.dump(data, handle)
     logger.info(f"position YAML 写出: {output} ({len(xyz)} 个 DU, frame={frame})")
     return output
@@ -274,6 +309,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         return 0
 
+    if args.anchor:
+        logger.warning("--anchor 只作用于 --output 写出的 YAML; 打印表格按 YAML 的 du_gps 选点")
     table = [row for row in load_rtk_table(args.csv) if args.frame in row["frames"]]
     gps = read_yaml_du_gps(args.yaml)
     print(f"{'DU':>6}  {'RTK点':>8}  {'x_North':>10}  {'y_East':>10}  {'z_Height':>9}")
