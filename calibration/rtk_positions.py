@@ -33,6 +33,13 @@ from logger_config import logger  # noqa: E402
 
 DEFAULT_RTK_CSV = os.path.join(_HERE, "GRAND_GP65_RTK_positions_with13.csv")
 
+#: ``du_id -> xyz`` 的唯一来源(``ID x y z``, ``#`` 为注释)。它的 y 与 CSV 的
+#: ``Y_East`` 反号: 68 个点里 66 个按 ``(x, -y)`` 与 CSV 记录的残差 <1 m (中位 0.24 m)。
+DEFAULT_DU_LAYOUT = os.path.join(_REPO_ROOT, "position", "_gp65_rtksort.txt")
+
+#: 布局表坐标与 CSV 记录的最大可接受残差; 超过则视为不是同一个阵列, 回落 GPS 选点
+_CROSSWALK_TOL_M = 5.0
+
 #: 三套参考系在 CSV 里的列号 (PointName, ID, lat, lon, alt 之后的第 5..13 列)
 #:
 #: 与 ``position/_gp65_rtksort.txt`` 同一框架的是 ``new_cs``: 用该表 48 个 <150 m 的
@@ -83,6 +90,43 @@ def load_rtk_table(csv_path: str = DEFAULT_RTK_CSV) -> List[dict]:
     return table
 
 
+def load_xyz_table(path: str) -> Dict[int, Tuple[float, float, float]]:
+    """读 ``ID x y z`` 布局表 (``position/_gp65_rtksort*.txt``; ``#`` 为注释)。"""
+    out: Dict[int, Tuple[float, float, float]] = {}
+    with open(path) as handle:
+        for line in handle:
+            parts = line.strip().replace(",", " ").split()
+            if len(parts) < 4 or parts[0].startswith("#"):
+                continue
+            try:
+                out[int(parts[0])] = (float(parts[1]), float(parts[2]), float(parts[3]))
+            except ValueError:
+                continue
+    return out
+
+
+def du_crosswalk(du_layout: str, table: List[dict]) -> Dict[int, dict]:
+    """``du_id -> CSV 记录``: 用布局表的 ``(x, -y)`` 找同一条 RTK 记录。
+
+    残差超过 :data:`_CROSSWALK_TOL_M` 的 DU 不写入(调用方回落 GPS 选点)。
+    """
+    rows = [row for row in table if "new_cs" in row["frames"]]
+    crosswalk: Dict[int, dict] = {}
+    for du_id, (x, y, _z) in load_xyz_table(du_layout).items():
+        best = min(
+            rows,
+            key=lambda row: (row["frames"]["new_cs"][0] - x) ** 2
+            + (row["frames"]["new_cs"][1] + y) ** 2,
+            default=None,
+        )
+        if best is None:
+            continue
+        rx, ry = best["frames"]["new_cs"][:2]
+        if math.hypot(rx - x, ry + y) <= _CROSSWALK_TOL_M:
+            crosswalk[du_id] = best
+    return crosswalk
+
+
 def read_yaml_du_gps(source) -> Dict[int, Tuple[float, float, float]]:
     """从一个 matching YAML (路径或已加载的 dict) 收集 ``{du_id: (lat, lon, alt)}``。"""
     if isinstance(source, (str, os.PathLike)):
@@ -129,15 +173,16 @@ def nearest_rtk_point(lat: float, lon: float, table: List[dict]) -> dict:
     return best
 
 
-def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV,
-                    frame: str = "new_cs") -> Dict[int, Tuple[float, float, float]]:
-    """把每个 DU 对到最近的 RTK 点, 返回 ``{du_id: (x, y, z)}``。
+def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
+                    du_layout: str = DEFAULT_DU_LAYOUT) -> Dict[int, Tuple[float, float, float]]:
+    """返回 ``{du_id: (x, y, z)}``, 数值取自 CSV 记录。
 
-    ``source`` 是 matching YAML 路径或已加载 dict; ``frame`` 取自 :data:`FRAME_COLUMNS`。
-    关联依据只有 YAML 的 ``du_gps``(板载 GPS, 精度 ~330 m): 在 500 m 阵元间距下,
-    neighbouring 天线会选到同一个 RTK 点, 输出坐标只到"最近点"这一级。
+    ``source`` 是 matching YAML 路径或已加载 dict; ``frame`` 取自 :data:`FRAME_COLUMNS`,
+    数值就是该记录 ``frame`` 三列的原值。
 
-    shortcut: 只用板载 GPS, 邻近阵元无法唯一区分; 需要逐天线精确配对时改用带 du_xyz 的输入
+    选记录的顺序: ``du_layout`` 的 ``du_id -> xyz`` 做跨接(残差 <5 m 才算命中, 见
+    :func:`du_crosswalk`); 布局表里没有的 DU 才回落到 YAML 的 ``du_gps`` 最近邻。
+    GPS 精度 ~330 m, 500 m 间距下邻近阵元分不开, 所以那一路会复用记录并告警。
     """
     if frame not in FRAME_COLUMNS:
         raise ValueError(f"frame 必须是 {sorted(FRAME_COLUMNS)} 之一, 收到 {frame!r}")
@@ -147,9 +192,20 @@ def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV,
         raise ValueError(f"{csv_path}: 没有 {frame} 参考系的数据")
 
     gps = read_yaml_du_gps(source)
+    crosswalk = du_crosswalk(du_layout, table) if du_layout else {}
     xyz = {}
+    fallback = []
     for du_id, (lat, lon, _alt) in gps.items():
-        xyz[du_id] = nearest_rtk_point(lat, lon, table)["frames"][frame]
+        row = crosswalk.get(du_id)
+        if row is None:
+            fallback.append(du_id)
+            row = nearest_rtk_point(lat, lon, table)
+        xyz[du_id] = row["frames"][frame]
+    if fallback:
+        logger.warning(
+            f"{len(fallback)} 个 DU 不在布局表 {du_layout} 里(或残差 >{_CROSSWALK_TOL_M:.0f} m), "
+            f"按 du_gps 最近邻选记录: {sorted(fallback)[:10]}"
+        )
     distinct = len({tuple(xyz[k]) for k in xyz})
     if distinct < len(xyz):
         logger.warning(
@@ -166,7 +222,8 @@ def position_yaml_path(yaml_path: str) -> str:
 
 
 def write_position_yaml(source, output: Optional[str] = None,
-                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs") -> str:
+                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
+                        du_layout: str = DEFAULT_DU_LAYOUT) -> str:
     """把每个 DU 的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
 
     ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致),
@@ -185,7 +242,7 @@ def write_position_yaml(source, output: Optional[str] = None,
             raise ValueError("source 是 dict 时必须显式给 output")
         output = position_yaml_path(os.fspath(source))
 
-    xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame)
+    xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame, du_layout=du_layout)
     for payload in data.values():
         if not isinstance(payload, dict):
             continue
@@ -208,13 +265,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("yaml", help="readroot 写出的 matching YAML")
     parser.add_argument("--csv", default=DEFAULT_RTK_CSV, help="RTK 表 (默认: 本目录的 GP65/GP13 表)")
     parser.add_argument("--frame", default="new_cs", choices=sorted(FRAME_COLUMNS))
+    parser.add_argument("--layout", default=DEFAULT_DU_LAYOUT,
+                        help="du_id -> xyz 布局表 (默认: position/_gp65_rtksort.txt)")
     parser.add_argument("--output", default=None,
                         help="写成 YAML (通常给 <stem>_position.yaml); 不给则只打印表格")
     args = parser.parse_args(argv)
 
     if args.output is not None:
         try:
-            print(write_position_yaml(args.yaml, args.output, args.csv, args.frame))
+            print(write_position_yaml(args.yaml, args.output, args.csv, args.frame,
+                                      args.layout))
         except (ValueError, OSError) as exc:
             logger.error(f"写 {args.output} 失败: {exc}")
             return 2

@@ -98,10 +98,11 @@ python loop.py --reader starshape \
 1. read 阶段：trigger 用 `readroot/read_header.py`（`--with-signal` 时改用
    `readroot/read_trace.py`）；`--reader coreas` 用 `readroot/read_coreas.py`，
    `--reader starshape` 用 `readroot/read_starshape.py`；
-2. rtk 位置步骤：`calibration/rtk_positions.py` 用 read 阶段写出的 `du_gps` 找最近 RTK 点
-   （板载 GPS 精度 ~330 m，500 m 阵元间距下邻近天体会落到同一个 RTK 点），写出
-   `_position.yaml`（逐天线 `du_xyz`，数值原样取 `calibration/GRAND_GP65_RTK_positions_with13.csv`
-   对应记录的 `new_cs` 列，不旋转）；
+2. rtk 位置步骤：`calibration/rtk_positions.py` 按 `--layout`（默认
+   `position/_gp65_rtksort.txt`）的 `du_id → xyz` 跨接到 CSV 记录（布局表 `(x, -y)` 与 CSV
+   `new_cs` 只差 y 反号，残差 <5 m 才算命中），写出 `_position.yaml`；每根天线的 `du_xyz`
+   就是该记录 `new_cs` 三列的原值（不旋转）。布局表里没有的 DU 才回落 `du_gps` 最近邻
+   （板载 GPS ~330 m，500 m 间距下会复用邻居的记录并告警）；
 3. 时间标定步骤：`calibration/time_calibration.py` 用每个事例自带的 `datetime` 选标定窗口，
    把 `_position.yaml` 的 `time` 换成标定后的值，写出 **`_toffset.yaml`**；
 4. `main.py` 以 `_toffset.yaml` 为输入，带 `--skip-offset`（时间偏移只施加一次；坐标来自

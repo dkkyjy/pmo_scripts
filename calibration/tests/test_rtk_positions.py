@@ -126,6 +126,20 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
     assert data["1"]["time"] == {"1": 10, "2": 20}               # 原字段不动
 
 
+def test_crosswalk_keys_records_by_du_id(tmp_path):
+    """布局表里有该 DU 时, 用它(x, -y)定位到的 CSV 记录 —— 而不是 GPS 最近邻。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    # DU 1 的真实位置是 (10, -11): GPS 故意写偏, 只要走 GPS 就会落到 p2
+    src = _yaml_dict({1: (40.002, 94.0, 1210.0)})
+    layout = tmp_path / "layout.txt"
+    layout.write_text("1 10.0 -11.0 12.0\n2 900.0 900.0 0.0\n", encoding="utf-8")
+
+    xyz = rp.du_xyz_from_rtk(src, csv_path, du_layout=str(layout))
+
+    assert xyz[1] == (10.0, 11.0, 12.0)          # p1: 布局表命中, GPS(指向 p2)被忽略
+    assert rp.du_xyz_from_rtk(src, csv_path) == {1: (20.0, 21.0, 22.0)}  # 默认布局表不含 DU 1
+
+
 def test_position_yaml_path_suffix():
     assert rp.position_yaml_path("a/Trigger_x.yaml") == "a/Trigger_x_position.yaml"
 
