@@ -725,62 +725,71 @@ def process_date(task: TaskSpec) -> TaskResult:
                     )
                     return (file_path, 2)
 
-    # ── readroot 之后: du_gps -> du_xyz, 写出 <stem>_position.yaml ──────────
-    # main.py 的唯一坐标来源是 YAML 的 du_xyz, 所以这一步失败就等于没有布局
-    position_yaml = position_yaml_path(
-        matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
-    )
-    if task.skip_position:
-        logger.info(f"Skipping rtk_positions for {file_path} (--skip-position)")
-    else:
-        position_cmd = make_position_command(
-            file_path, date, out_dir_base, with_signal, channel, reader,
+    # ── trigger: du_gps -> du_xyz -> 时间标定; 仿真 YAML 已自带 du_xyz ──────
+    # coreas/starshape 的 reader 已把该仿真的逐事例布局写进 du_xyz, 且 gps_time 是
+    # 合成值: 再跑 RTK 跨接(GP65 布局)或时间标定都会覆盖/污染它, 所以两步只对 trigger 生效。
+    main_input_yaml = None          # None => main.py 用 reader 写出的 <stem>.yaml
+    if reader != "trigger":
+        logger.info(
+            f"{reader} YAML already carries du_xyz and a synthetic gps_time; "
+            f"skipping rtk_positions/time_calibration for {file_path}"
         )
-        logger.info(f"{' '.join(position_cmd)}")
-        if do_run:
-            try:
-                p = subprocess.run(position_cmd, check=False)
-                if p.returncode != 0:
+    else:
+        # ── readroot 之后: du_gps -> du_xyz, 写出 <stem>_position.yaml ──────────
+        # main.py 的唯一坐标来源是 YAML 的 du_xyz, 所以这一步失败就等于没有布局
+        position_yaml = position_yaml_path(
+            matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
+        )
+        if task.skip_position:
+            logger.info(f"Skipping rtk_positions for {file_path} (--skip-position)")
+        else:
+            position_cmd = make_position_command(
+                file_path, date, out_dir_base, with_signal, channel, reader,
+            )
+            logger.info(f"{' '.join(position_cmd)}")
+            if do_run:
+                try:
+                    p = subprocess.run(position_cmd, check=False)
+                    if p.returncode != 0:
+                        logger.error(
+                            f"rtk_positions failed for {file_path} with exit {p.returncode}; "
+                            "main.py will abort: the YAML then carries no du_xyz"
+                        )
+                except FileNotFoundError:
                     logger.error(
-                        f"rtk_positions failed for {file_path} with exit {p.returncode}; "
+                        f"Executable not found when running: {position_cmd[0]}; "
                         "main.py will abort: the YAML then carries no du_xyz"
                     )
-            except FileNotFoundError:
-                logger.error(
-                    f"Executable not found when running: {position_cmd[0]}; "
-                    "main.py will abort: the YAML then carries no du_xyz"
-                )
-        # 预览(do_run=False)时也按"会生成"来打印, 保证 dry-run 与真实执行一致
-        if not do_run or os.path.exists(position_yaml):
-            logger.info(f"main.py will use RTK coordinates from {position_yaml}")
+            # 预览(do_run=False)时也按"会生成"来打印, 保证 dry-run 与真实执行一致
+            if not do_run or os.path.exists(position_yaml):
+                logger.info(f"main.py will use RTK coordinates from {position_yaml}")
 
-    # ── rtk 之后、main 之前: 时间标定 _position.yaml -> _toffset.yaml ──────
-    calibrated_yaml = time_calibrated_path(position_yaml)
-    main_input_yaml = None          # None => main.py 用 <stem>.yaml(自己标定)
-    if task.skip_time_calibration:
-        logger.info(f"Skipping time calibration for {file_path} (--skip-time-calibration)")
-    else:
-        time_cal_cmd = make_time_calibration_command(
-            file_path, date, out_dir_base, with_signal, channel, reader,
-            csv_path=offset_csv,
-        )
-        logger.info(f"{' '.join(time_cal_cmd)}")
-        if do_run:
-            try:
-                p = subprocess.run(time_cal_cmd, check=False)
-                if p.returncode != 0:
+        # ── rtk 之后、main 之前: 时间标定 _position.yaml -> _toffset.yaml ──────
+        calibrated_yaml = time_calibrated_path(position_yaml)
+        if task.skip_time_calibration:
+            logger.info(f"Skipping time calibration for {file_path} (--skip-time-calibration)")
+        else:
+            time_cal_cmd = make_time_calibration_command(
+                file_path, date, out_dir_base, with_signal, channel, reader,
+                csv_path=offset_csv,
+            )
+            logger.info(f"{' '.join(time_cal_cmd)}")
+            if do_run:
+                try:
+                    p = subprocess.run(time_cal_cmd, check=False)
+                    if p.returncode != 0:
+                        logger.warning(
+                            f"time_calibration failed for {file_path} with exit {p.returncode}; "
+                            "falling back to main.py's own offset calibration"
+                        )
+                except FileNotFoundError:
                     logger.warning(
-                        f"time_calibration failed for {file_path} with exit {p.returncode}; "
+                        f"Executable not found when running: {time_cal_cmd[0]}; "
                         "falling back to main.py's own offset calibration"
                     )
-            except FileNotFoundError:
-                logger.warning(
-                    f"Executable not found when running: {time_cal_cmd[0]}; "
-                    "falling back to main.py's own offset calibration"
-                )
-        if not do_run or os.path.exists(calibrated_yaml):
-            main_input_yaml = calibrated_yaml
-            logger.info(f"main.py will consume the time-calibrated YAML: {calibrated_yaml}")
+            if not do_run or os.path.exists(calibrated_yaml):
+                main_input_yaml = calibrated_yaml
+                logger.info(f"main.py will consume the time-calibrated YAML: {calibrated_yaml}")
 
     if only_read:
         logger.info(f"Skipping main.py for {file_path} (only-read)")
