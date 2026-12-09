@@ -17,17 +17,21 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import uproot
 
 from logger_config import logger
 from readroot.common import (
     DATETIME_FORMAT,
+    GPS_EVENT_BRANCHES,
     EventPayload,
     YamlData,
     build_synthetic_gps_times,
     build_time_map_and_du_ids,
+    du_gps_from_event_arrays,
+    du_gps_from_run_tree,
+    find_coreas_companion,
     find_event_tree_key,
     format_event_datetime,
     mkdir as shared_mkdir,
@@ -40,12 +44,14 @@ EventNumberList = List[int]
 DuIdList = List[List[int]]
 GpsTimeList = List[List[int]]
 DuNanosecondList = List[List[int]]
+DuGpsList = List[Optional[Dict[str, List[float]]]]
 ReadHeaderResult = Tuple[
     RunNumberList,
     EventNumberList,
     DuIdList,
     GpsTimeList,
     DuNanosecondList,
+    DuGpsList,
 ]
 EventPayload = Dict[str, Any]
 YamlData = Dict[str, EventPayload]
@@ -83,10 +89,17 @@ def read_file_du_time_ns(file_name: str) -> ReadHeaderResult:
     events = root_file[key_name]
 
     if tree_kind == "teventadc":
-        data = events.arrays(
-            ["run_number", "event_number", "du_id", "gps_time", "du_nanoseconds"],
-            library="np",
-        )
+        branches = [
+            "run_number",
+            "event_number",
+            "du_id",
+            "gps_time",
+            "du_nanoseconds",
+        ]
+        has_du_gps = all(branch in events.keys() for branch in GPS_EVENT_BRANCHES)
+        if has_du_gps:
+            branches.extend(GPS_EVENT_BRANCHES)
+        data = events.arrays(branches, library="np")
         gps_time_list = data["gps_time"].tolist()
     else:  # tadc (CoREAS/Dunhuang simulation): synthesise a GPS time axis.
         data = events.arrays(
@@ -101,17 +114,37 @@ def read_file_du_time_ns(file_name: str) -> ReadHeaderResult:
         gps_time_list = build_synthetic_gps_times(
             base_time, data["event_number"].tolist()
         )
+        du_gps_run = None
+        run_path = find_coreas_companion(file_name, "run_")
+        if run_path is not None:
+            with uproot.open(run_path) as run_file:
+                du_gps_run = du_gps_from_run_tree(run_file)
 
     run_number_list = data["run_number"].tolist()
     event_number_list = data["event_number"].tolist()
     du_id_list = data["du_id"].tolist()
     du_nanosecond_list = data["du_nanoseconds"].tolist()
+
+    if tree_kind == "teventadc":
+        du_gps_list = (
+            du_gps_from_event_arrays(data, du_id_list) if has_du_gps
+            else [None] * len(du_id_list)
+        )
+    else:
+        # run 表覆盖整次运行, 只保留本事件出现的天线 (键集合与 du_id/time 一致)
+        du_gps_list = [
+            {str(int(du)): du_gps_run[str(int(du))] for du in ids if str(int(du)) in du_gps_run}
+            or None
+            for ids in du_id_list
+        ] if du_gps_run else [None] * len(du_id_list) if du_gps_run else [None] * len(du_id_list)
+
     return (
         run_number_list,
         event_number_list,
         du_id_list,
         gps_time_list,
         du_nanosecond_list,
+        du_gps_list,
     )
 
 
@@ -123,13 +156,18 @@ def build_event_payload(
     du_nanoseconds: List[int],
     index: int,
     file_path: str,
+    du_gps: Optional[Dict[str, List[float]]] = None,
 ) -> EventPayload:
-    """Build one event payload in the YAML output schema."""
+    """Build one event payload in the YAML output schema.
+
+    ``du_gps`` (``{du_id: [lat, lon, alt]}``) is written as an extra key only
+    when the input carries it, so older consumers see an unchanged schema.
+    """
     time, list_du_id = build_time_map_and_du_ids(du_ids, du_nanoseconds)
     gps_time = gps_times[2]
     datetime_str = format_event_datetime(gps_times)
 
-    return {
+    payload = {
         "run_number": run_number,
         "event_number": event_number,
         "datetime": datetime_str,
@@ -139,6 +177,9 @@ def build_event_payload(
         "file": file_path,
         "index": index,
     }
+    if du_gps:
+        payload["du_gps"] = du_gps
+    return payload
 
 
 def cal_dict_du_ns(
@@ -149,6 +190,7 @@ def cal_dict_du_ns(
     du_nanosecond_list: DuNanosecondList,
     data_dict: YamlData,
     file_path: str = "",
+    du_gps_list: Optional[DuGpsList] = None,
 ) -> None:
     """Build output payloads for each event and write to ``data_dict``."""
     for index, du_ids in enumerate(du_id_list):
@@ -163,6 +205,7 @@ def cal_dict_du_ns(
             du_nanoseconds=du_nanosecond_list[index],
             index=index,
             file_path=file_path,
+            du_gps=du_gps_list[index] if du_gps_list else None,
         )
         data_dict[str(payload["event_number"])] = payload
 
@@ -170,8 +213,8 @@ def cal_dict_du_ns(
 def process_single_file(file_path: str, result_dict: YamlData) -> None:
     """Process one ROOT file and append parsed events into ``result_dict``."""
     try:
-        run_number, event_number, du_ids, gps_times, du_ns = read_file_du_time_ns(
-            file_path
+        run_number, event_number, du_ids, gps_times, du_ns, du_gps = (
+            read_file_du_time_ns(file_path)
         )
         file_name = os.path.basename(file_path)
         cal_dict_du_ns(
@@ -182,6 +225,7 @@ def process_single_file(file_path: str, result_dict: YamlData) -> None:
             du_ns,
             result_dict,
             file_name,
+            du_gps,
         )
     except Exception as exc:
         logger.warning(f"Error processing file {file_path}: {exc}, skipping")
