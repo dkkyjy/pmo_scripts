@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import yaml
 
@@ -118,8 +120,9 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
     out = rp.write_position_yaml(str(src), str(tmp_path / "x_position.yaml"), csv_path)
     data = yaml.safe_load(open(out))
 
-    assert data["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0], "2": [20.0, 21.0, 22.0]}
-    assert data["2"]["du_xyz"] == {"2": [20.0, 21.0, 22.0]}      # 只保留该事件的 DU
+    # 已按 DU7_ROTATION (-y, x) 转到主链约定: (10,11,12) -> (-11, 10, 12)
+    assert data["1"]["du_xyz"] == {"1": [-11.0, 10.0, 12.0], "2": [-21.0, 20.0, 22.0]}
+    assert data["2"]["du_xyz"] == {"2": [-21.0, 20.0, 22.0]}     # 只保留该事件的 DU
     assert data["1"]["time"] == {"1": 10, "2": 20}               # 原字段不动
 
 
@@ -147,3 +150,27 @@ def test_calibration_preserves_scalar_time_values(tmp_path):
     value = payload["1"]["time"]["103"]
     assert isinstance(value, int), f"标量被写成 {type(value).__name__}"
     assert value != 1000          # 该窗口对 DU 103 有 -11.3 ns 偏移
+
+
+def test_main_derives_layout_table_from_position_yaml(tmp_path):
+    """main.py 的 --det-pos-from-yaml: 从 _position.yaml 的 du_xyz 落表; 内容不变不重写。"""
+    import main as M
+
+    src = tmp_path / "x.yaml"
+    yaml.dump({"1": {"du_id": ["103"], "time": {"103": 1}}}, open(src, "w"))
+    yaml.dump({"1": {"du_id": ["103"], "du_xyz": {"103": [-11.0, 10.0, 12.0]}}},
+              open(tmp_path / "x_position.yaml", "w"))
+
+    table = M._det_pos_table_from_yaml(str(src))
+    assert table is not None
+    rows = [line.split() for line in open(table) if line.strip()]
+    assert rows == [["103", "-11.0000", "10.0000", "12.0000"]]
+
+    first_mtime = os.stat(table).st_mtime_ns
+    M._det_pos_table_from_yaml(str(src))
+    assert os.stat(table).st_mtime_ns == first_mtime      # 内容未变 -> 不刷新 mtime
+
+    # 没有 du_xyz 时返回 None (调用方据此回落默认表)
+    plain = tmp_path / "plain.yaml"
+    yaml.dump({"1": {"du_id": ["103"]}}, open(plain, "w"))
+    assert M._det_pos_table_from_yaml(str(plain)) is None
