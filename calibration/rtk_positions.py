@@ -5,8 +5,17 @@ YAML 由 ``readroot`` 写出 (``du_gps = {du_id: [lat_deg, lon_deg, alt_m]}``, �
 (前两行是"参考系分组标签 + 列名"), 每个点给三套坐标
 ``X_North_m, Y_East_m, Z_Height_m``: ``new_cs`` / ``unit_one`` / ``gps_center``。
 
-匹配只做**最近邻**: 按水平 GPS 距离取最接近的 RTK 记录, 不要求一一对应(不同 DU 可以落到
-同一条记录, 也不必每条记录都被用到)。写进 ``du_xyz`` 的数值就是该记录的列值, 不做旋转。
+三层结构(与 ``calibration/time_calibration.py`` 一致):
+
+* :func:`position_yaml` —— 文件层: 整份 YAML 逐事例调下层, 可选写回文件;
+* :func:`position_payload` —— 外层: 一个事例的 payload 进、加好 ``du_xyz`` 的 payload 出;
+* :func:`du_xyz_from_gps` —— 内层: ``{du_id: (lat, lon, alt)}`` 进, ``{du_id: (x, y, z)}`` 出;
+  ``payload`` 只在 :func:`du_gps_from_payload` 里解析一次。
+
+选记录**跨接优先、最近邻兜底**: 先按 ``position/_gp65_rtksort.txt`` 的 ``du_id -> xyz``
+定位 CSV 记录(残差 <5 m 才算命中), 布局表里没有的 DU 才按水平 GPS 距离取最近点。
+不要求一一对应(不同 DU 可以落到同一条记录)。写进 ``du_xyz`` 的数值就是该记录的列值,
+不做旋转或平移。
 
 用法::
 
@@ -127,36 +136,19 @@ def du_crosswalk(du_layout: str, table: List[dict]) -> Dict[int, dict]:
     return crosswalk
 
 
-def read_yaml_du_gps(source) -> Dict[int, Tuple[float, float, float]]:
-    """从一个 matching YAML (路径或已加载的 dict) 收集 ``{du_id: (lat, lon, alt)}``。"""
-    if isinstance(source, (str, os.PathLike)):
-        with open(os.fspath(source)) as handle:
-            data = yaml.safe_load(handle)
-    else:
-        data = source
-    if not isinstance(data, dict):
-        raise ValueError("YAML 顶层不是事件字典")
+def du_gps_from_payload(payload: dict) -> Dict[int, Tuple[float, float, float]]:
+    """解析一个事例 payload 的 ``du_gps``, 返回 ``{du_id: (lat, lon, alt)}``。
 
+    没有 ``du_gps`` 或全部无法解析时返回 ``{}``(是否算错误由调用方决定)。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("payload 必须是事例 dict")
     gps: Dict[int, Tuple[float, float, float]] = {}
-    inconsistent = set()
-    for payload in data.values():
-        if not isinstance(payload, dict):
+    for du, value in (payload.get("du_gps") or {}).items():
+        try:
+            gps[int(du)] = (float(value[0]), float(value[1]), float(value[2]))
+        except (TypeError, ValueError, IndexError):
             continue
-        for du, value in (payload.get("du_gps") or {}).items():
-            try:
-                current = (float(value[0]), float(value[1]), float(value[2]))
-            except (TypeError, ValueError, IndexError):
-                continue
-            du_id = int(du)
-            if du_id in gps and gps[du_id] != current:
-                inconsistent.add(du_id)
-            else:
-                gps.setdefault(du_id, current)
-    if inconsistent:
-        logger.warning(f"{len(inconsistent)} 个 DU 的 GPS 在不同事件里不一致, 取首见值: "
-                       f"{sorted(inconsistent)[:10]}")
-    if not gps:
-        raise ValueError("YAML 里没有 du_gps（readroot 未写出，或输入本身不带 GPS）")
     return gps
 
 
@@ -173,16 +165,14 @@ def nearest_rtk_point(lat: float, lon: float, table: List[dict]) -> dict:
     return best
 
 
-def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
+def du_xyz_from_gps(gps: Dict[int, Tuple[float, float, float]],
+                    csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
                     du_layout: str = DEFAULT_DU_LAYOUT) -> Dict[int, Tuple[float, float, float]]:
-    """返回 ``{du_id: (x, y, z)}``, 数值取自 CSV 记录。
+    """内层(纯数据): ``{du_id: (lat, lon, alt)}`` -> ``{du_id: (x, y, z)}``。
 
-    ``source`` 是 matching YAML 路径或已加载 dict; ``frame`` 取自 :data:`FRAME_COLUMNS`,
-    数值就是该记录 ``frame`` 三列的原值。
-
-    选记录的顺序: ``du_layout`` 的 ``du_id -> xyz`` 做跨接(残差 <5 m 才算命中, 见
-    :func:`du_crosswalk`); 布局表里没有的 DU 才回落到 YAML 的 ``du_gps`` 最近邻。
-    GPS 精度 ~330 m, 500 m 间距下邻近阵元分不开, 所以那一路会复用记录并告警。
+    数值取自 CSV 记录的 ``frame`` 三列原值。选记录顺序: ``du_layout`` 的 ``du_id -> xyz``
+    跨接(残差 <5 m 才算命中, 见 :func:`du_crosswalk`), 布局表里没有的 DU 才回落到
+    ``gps`` 最近邻 —— 板载 GPS 精度 ~330 m, 500 m 间距下多数邻近阵元分不开, 会复用记录。
     """
     if frame not in FRAME_COLUMNS:
         raise ValueError(f"frame 必须是 {sorted(FRAME_COLUMNS)} 之一, 收到 {frame!r}")
@@ -191,7 +181,6 @@ def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_c
     if not table:
         raise ValueError(f"{csv_path}: 没有 {frame} 参考系的数据")
 
-    gps = read_yaml_du_gps(source)
     crosswalk = du_crosswalk(du_layout, table) if du_layout else {}
     xyz = {}
     fallback = []
@@ -212,8 +201,39 @@ def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_c
             f"{len(xyz)} 个 DU 只对到 {distinct} 个不同 RTK 点 "
             f"({len(xyz) - distinct} 个 DU 拿到的是邻居的坐标): 板载 GPS 精度不足以区分邻近阵元"
         )
-    logger.info(f"{len(xyz)} 个 DU 按最近邻对到 RTK ({frame})")
+    logger.info(f"{len(xyz)} 个 DU 对到 RTK 记录 ({frame})")
     return xyz
+
+
+def _attach_du_xyz(payload: dict, xyz: Dict[int, Tuple[float, float, float]]) -> dict:
+    """把 ``xyz`` 按该事例的 ``du_id`` 剪成 ``du_xyz``, 返回新 payload(入参不动)。"""
+    result = dict(payload)
+    kept = {}
+    for du in payload.get("du_id") or []:
+        value = xyz.get(int(du))
+        if value is not None:
+            kept[str(int(du))] = [float(value[0]), float(value[1]), float(value[2])]
+    if kept:
+        result["du_xyz"] = kept
+    return result
+
+
+def position_payload(payload: dict, gps: Optional[Dict[int, Tuple[float, float, float]]] = None,
+                     csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
+                     du_layout: str = DEFAULT_DU_LAYOUT) -> dict:
+    """外层: 一个事例 payload -> **加好 ``du_xyz`` 的新 payload**, 入参不被修改。
+
+    内部解包 ``du_gps`` 交给 :func:`du_xyz_from_gps`; ``gps`` 给了就直接用(多事例共享
+    同一份 GPS 时省一次解析)。``du_xyz`` 只保留该事例 ``du_id`` 里出现过的天线,
+    键集合与 ``time``/``du_gps`` 一致; 数值原样取自 CSV 记录, 不做旋转或平移。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("payload 必须是事例 dict")
+    gps_map = du_gps_from_payload(payload) if gps is None else gps
+    if not gps_map:
+        raise ValueError("payload 里没有 du_gps（readroot 未写出，或输入本身不带 GPS）")
+
+    return _attach_du_xyz(payload, du_xyz_from_gps(gps_map, csv_path, frame, du_layout))
 
 
 def position_yaml_path(yaml_path: str) -> str:
@@ -221,14 +241,13 @@ def position_yaml_path(yaml_path: str) -> str:
     return yaml_path.replace(".yaml", "_position.yaml")
 
 
-def write_position_yaml(source, output: Optional[str] = None,
-                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
-                        du_layout: str = DEFAULT_DU_LAYOUT) -> str:
-    """把每个 DU 的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
+def position_yaml(source, output: Optional[str] = None,
+                  csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
+                  du_layout: str = DEFAULT_DU_LAYOUT) -> Tuple[dict, Optional[str]]:
+    """整份 matching YAML 逐事例调 :func:`position_payload`。
 
-    ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致),
-    数值**原样取自 CSV 记录**的 ``frame`` 列(默认 ``new_cs``), 不做旋转或平移;
-    ``main.py --det-pos-from-yaml`` 直接用它。输出默认写到 ``<source>_position.yaml``。
+    ``source`` 是 YAML 路径或已加载 dict; ``output`` 给了就写文件。返回 ``(data, path)``。
+    各事例的 ``du_gps`` 若互相矛盾(同一 DU 不同坐标)会告警, 每侧按自己的值算。
     """
     if isinstance(source, (str, os.PathLike)):
         with open(os.fspath(source)) as handle:
@@ -237,27 +256,45 @@ def write_position_yaml(source, output: Optional[str] = None,
         data = dict(source)
     if not isinstance(data, dict):
         raise ValueError("YAML 顶层不是事件字典")
+
+    seen: Dict[int, Tuple[float, float, float]] = {}
+    inconsistent = set()
+    for payload in data.values():
+        if not isinstance(payload, dict):
+            continue
+        for du_id, value in du_gps_from_payload(payload).items():
+            if du_id in seen and seen[du_id] != value:
+                inconsistent.add(du_id)
+            else:
+                seen.setdefault(du_id, value)
+    if not seen:
+        raise ValueError("YAML 里没有 du_gps（readroot 未写出，或输入本身不带 GPS）")
+    if inconsistent:
+        logger.warning(f"{len(inconsistent)} 个 DU 的 du_gps 在不同事件里不一致: "
+                       f"{sorted(inconsistent)[:10]}")
+    xyz = du_xyz_from_gps(seen, csv_path, frame, du_layout)   # 每份 YAML 只算一次
+    for key, payload in list(data.items()):
+        if isinstance(payload, dict):
+            data[key] = _attach_du_xyz(payload, xyz)
+
+    if output is not None:
+        with open(os.fspath(output), "w") as handle:
+            yaml.dump(data, handle)
+        logger.info(f"position YAML 写出: {output} ({len(seen)} 个 DU, frame={frame})")
+        return data, os.fspath(output)
+    return data, None
+
+
+def write_position_yaml(source, output: Optional[str] = None,
+                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs",
+                        du_layout: str = DEFAULT_DU_LAYOUT) -> str:
+    """写 ``<source>_position.yaml``(默认输出名) 并返回路径; 逻辑全在 :func:`position_yaml`。"""
     if output is None:
         if not isinstance(source, (str, os.PathLike)):
             raise ValueError("source 是 dict 时必须显式给 output")
         output = position_yaml_path(os.fspath(source))
-
-    xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame, du_layout=du_layout)
-    for payload in data.values():
-        if not isinstance(payload, dict):
-            continue
-        kept = {}
-        for du in payload.get("du_id") or []:
-            value = xyz.get(int(du))
-            if value is not None:
-                kept[str(int(du))] = [float(value[0]), float(value[1]), float(value[2])]
-        if kept:
-            payload["du_xyz"] = kept
-
-    with open(os.fspath(output), "w") as handle:
-        yaml.dump(data, handle)
-    logger.info(f"position YAML 写出: {output} ({len(xyz)} 个 DU, frame={frame})")
-    return output
+    _data, path = position_yaml(source, output, csv_path, frame, du_layout)
+    return path
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -281,7 +318,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     table = [row for row in load_rtk_table(args.csv) if args.frame in row["frames"]]
-    gps = read_yaml_du_gps(args.yaml)
+    with open(args.yaml) as handle:
+        data = yaml.safe_load(handle)
+    gps: Dict[int, Tuple[float, float, float]] = {}
+    for payload in (data or {}).values():
+        for du_id, value in du_gps_from_payload(payload).items():
+            gps.setdefault(du_id, value)
     print(f"{'DU':>6}  {'RTK点':>8}  {'x_North':>10}  {'y_East':>10}  {'z_Height':>9}")
     for du_id, (lat, lon, _alt) in sorted(gps.items()):
         row = nearest_rtk_point(lat, lon, table)
