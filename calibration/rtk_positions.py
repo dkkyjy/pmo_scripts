@@ -140,12 +140,60 @@ def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV,
     return xyz
 
 
+def position_yaml_path(yaml_path: str) -> str:
+    """``<stem>.yaml`` -> ``<stem>_position.yaml`` (同目录)。"""
+    return yaml_path.replace(".yaml", "_position.yaml")
+
+
+def write_position_yaml(source, output: Optional[str] = None,
+                        csv_path: str = DEFAULT_RTK_CSV, frame: str = "new_cs") -> str:
+    """把最近邻得到的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
+
+    ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致)。
+    输出默认写到 ``<source>_position.yaml``; 原文件不动。
+    """
+    data = yaml.safe_load(open(source)) if isinstance(source, str) else dict(source)
+    if not isinstance(data, dict):
+        raise ValueError("YAML 顶层不是事件字典")
+    if output is None:
+        if not isinstance(source, str):
+            raise ValueError("source 是 dict 时必须显式给 output")
+        output = position_yaml_path(source)
+
+    xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame)
+    for payload in data.values():
+        if not isinstance(payload, dict):
+            continue
+        kept = {}
+        for du in payload.get("du_id") or []:
+            value = xyz.get(int(du))
+            if value is not None:
+                kept[str(int(du))] = [float(value[0]), float(value[1]), float(value[2])]
+        if kept:
+            payload["du_xyz"] = kept
+
+    with open(output, "w") as handle:
+        yaml.dump(data, handle)
+    logger.info(f"position YAML 写出: {output} ({len(xyz)} 个 DU, frame={frame})")
+    return output
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="YAML 的 du_gps 最近邻 → RTK 的 X/Y/Z")
     parser.add_argument("yaml", help="readroot 写出的 matching YAML")
     parser.add_argument("--csv", default=DEFAULT_RTK_CSV, help="RTK 表 (默认: 本目录的 GP65/GP13 表)")
     parser.add_argument("--frame", default="new_cs", choices=sorted(FRAME_COLUMNS))
+    parser.add_argument("--output", default=None,
+                        help="写成 YAML (通常给 <stem>_position.yaml); 不给则只打印表格")
     args = parser.parse_args(argv)
+
+    if args.output is not None:
+        try:
+            print(write_position_yaml(args.yaml, args.output, args.csv, args.frame))
+        except (ValueError, OSError) as exc:
+            logger.error(f"写 {args.output} 失败: {exc}")
+            return 2
+        return 0
 
     table = [row for row in load_rtk_table(args.csv) if args.frame in row["frames"]]
     gps = read_yaml_du_gps(args.yaml)

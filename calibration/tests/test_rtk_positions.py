@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pytest
+import yaml
 
 from calibration import rtk_positions as rp
 
@@ -96,3 +97,31 @@ def test_du_xyz_frame_selection_changes_coordinates(tmp_path):
 def test_yaml_without_du_gps_raises(tmp_path):
     with pytest.raises(ValueError, match="du_gps"):
         rp.du_xyz_from_rtk({"1": {"event_number": 1}}, _write_csv(tmp_path / "rtk.csv"))
+
+
+def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
+    """写出的 YAML 保留原字段, 每个事件加 du_xyz (键集合与 du_id 一致)。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    src = tmp_path / "x.yaml"
+    src.write_text(
+        "'1':\n"
+        "  du_id: ['1', '2']\n"
+        "  du_gps: {'1': [40.001, 94.0, 1205.0], '2': [40.002, 94.0, 1210.0]}\n"
+        "  time: {'1': 10, '2': 20}\n"
+        "'2':\n"
+        "  du_id: ['2']\n"
+        "  du_gps: {'2': [40.002, 94.0, 1210.0]}\n"
+        "  time: {'2': 30}\n",
+        encoding="utf-8",
+    )
+
+    out = rp.write_position_yaml(str(src), str(tmp_path / "x_position.yaml"), csv_path)
+    data = yaml.safe_load(open(out))
+
+    assert data["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0], "2": [20.0, 21.0, 22.0]}
+    assert data["2"]["du_xyz"] == {"2": [20.0, 21.0, 22.0]}      # 只保留该事件的 DU
+    assert data["1"]["time"] == {"1": 10, "2": 20}               # 原字段不动
+
+
+def test_position_yaml_path_suffix():
+    assert rp.position_yaml_path("a/Trigger_x.yaml") == "a/Trigger_x_position.yaml"
