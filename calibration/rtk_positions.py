@@ -1,0 +1,162 @@
+"""用 YAML 里的逐天线 GPS 坐标, 就近取 RTK 表里该天线的 X/Y/Z。
+
+YAML 由 ``readroot`` 写出 (``du_gps = {du_id: [lat_deg, lon_deg, alt_m]}``, 见
+``readroot/common.py``); RTK 表是本目录的 ``GRAND_GP65_RTK_positions_with13.csv``
+(前两行是"参考系分组标签 + 列名"), 每个点给三套坐标
+``X_North_m, Y_East_m, Z_Height_m``: ``new_cs`` / ``unit_one`` / ``gps_center``。
+
+匹配只做**最近邻**: 按水平 GPS 距离取最接近的 RTK 点, 不要求一一对应(不同 DU 可以落到
+同一个点, 也不必每个 RTK 点都被用到)。
+
+用法::
+
+    python calibration/rtk_positions.py <matching.yaml> [--frame new_cs]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import os
+import sys
+from typing import Dict, List, Optional, Tuple
+
+import yaml
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_HERE)
+if _REPO_ROOT not in sys.path:      # 让 logger_config 可导入
+    sys.path.insert(0, _REPO_ROOT)
+
+from logger_config import logger  # noqa: E402
+
+DEFAULT_RTK_CSV = os.path.join(_HERE, "GRAND_GP65_RTK_positions_with13.csv")
+
+#: 三套参考系在 CSV 里的列号 (PointName, ID, lat, lon, alt 之后的第 5..13 列)
+#:
+#: 与 ``position/_gp65_rtksort.txt`` 同一框架的是 ``new_cs``: 用该表 48 个 <150 m 的
+#: 固定配对量, 残差中位 59 m / p90 88 m, 整体偏移 (-0.2, +51) m; ``unit_one`` 与
+#: ``gps_center`` 相对它整体偏 ~613 m, 不是该表的框架。
+FRAME_COLUMNS = {
+    "new_cs": (5, 6, 7),
+    "unit_one": (8, 9, 10),
+    "gps_center": (11, 12, 13),
+}
+
+_M_PER_DEG_LAT = 111320.0
+
+
+def load_rtk_table(csv_path: str = DEFAULT_RTK_CSV) -> List[dict]:
+    """读 RTK 表, 返回 ``[{point, id, lat, lon, alt, frames: {name: (x, y, z)}}]``。
+
+    表头是两行 (第一行参考系分组标签, 第二行列名); 只有一行标准表头时也能读。
+    """
+    with open(csv_path, newline="") as handle:
+        rows = [row for row in csv.reader(handle)]
+
+    header_index = next(
+        (i for i, row in enumerate(rows[:3]) if row and row[0].strip() == "PointName"),
+        None,
+    )
+    if header_index is None:
+        raise ValueError(f"{csv_path}: 找不到 'PointName' 表头行")
+
+    table: List[dict] = []
+    for row in rows[header_index + 1:]:
+        if len(row) < 5 or not row[1].strip():
+            continue
+        try:
+            lat, lon, alt = float(row[2]), float(row[3]), float(row[4])
+        except ValueError:
+            continue
+        frames = {}
+        for name, (cx, cy, cz) in FRAME_COLUMNS.items():
+            try:
+                frames[name] = (float(row[cx]), float(row[cy]), float(row[cz]))
+            except (IndexError, ValueError):
+                continue
+        table.append(dict(point=row[0].strip(), id=row[1].strip(),
+                          lat=lat, lon=lon, alt=alt, frames=frames))
+    if not table:
+        raise ValueError(f"{csv_path}: 没有可用的数据行")
+    return table
+
+
+def read_yaml_du_gps(source) -> Dict[int, Tuple[float, float, float]]:
+    """从一个 matching YAML (路径或已加载的 dict) 收集 ``{du_id: (lat, lon, alt)}``。"""
+    data = yaml.safe_load(open(source)) if isinstance(source, str) else source
+    if not isinstance(data, dict):
+        raise ValueError("YAML 顶层不是事件字典")
+
+    gps: Dict[int, Tuple[float, float, float]] = {}
+    for payload in data.values():
+        if not isinstance(payload, dict):
+            continue
+        for du, value in (payload.get("du_gps") or {}).items():
+            try:
+                gps.setdefault(int(du), (float(value[0]), float(value[1]), float(value[2])))
+            except (TypeError, ValueError, IndexError):
+                continue
+    if not gps:
+        raise ValueError("YAML 里没有 du_gps（readroot 未写出，或输入本身不带 GPS）")
+    return gps
+
+
+def nearest_rtk_point(lat: float, lon: float, table: List[dict]) -> dict:
+    """返回表里水平距离最近的点 (只用于选点, 不做误差报告)。"""
+    cos_lat = math.cos(math.radians(lat))
+    best, best_d2 = None, float("inf")
+    for row in table:
+        dn = (row["lat"] - lat) * _M_PER_DEG_LAT
+        de = (row["lon"] - lon) * _M_PER_DEG_LAT * cos_lat
+        d2 = dn * dn + de * de
+        if d2 < best_d2:
+            best, best_d2 = row, d2
+    return best
+
+
+def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV,
+                    frame: str = "new_cs") -> Dict[int, Tuple[float, float, float]]:
+    """按 GPS 最近邻把每个 DU 对到 RTK 表, 返回 ``{du_id: (x, y, z)}``。
+
+    ``source`` 是 matching YAML 路径或已加载 dict; ``frame`` 取自 :data:`FRAME_COLUMNS`。
+    每个 DU 都取最近的一个点 —— 不保证一一对应, 也不剔除远距离匹配。
+    需要知道最近点是谁时用 :func:`nearest_rtk_point`。
+    """
+    if frame not in FRAME_COLUMNS:
+        raise ValueError(f"frame 必须是 {sorted(FRAME_COLUMNS)} 之一, 收到 {frame!r}")
+
+    table = [row for row in load_rtk_table(csv_path) if frame in row["frames"]]
+    if not table:
+        raise ValueError(f"{csv_path}: 没有 {frame} 参考系的数据")
+
+    gps = read_yaml_du_gps(source)
+    xyz = {
+        du_id: nearest_rtk_point(lat, lon, table)["frames"][frame]
+        for du_id, (lat, lon, _alt) in gps.items()
+    }
+    logger.info(f"{len(xyz)} 个 DU 按最近邻对到 RTK ({frame})")
+    return xyz
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="YAML 的 du_gps 最近邻 → RTK 的 X/Y/Z")
+    parser.add_argument("yaml", help="readroot 写出的 matching YAML")
+    parser.add_argument("--csv", default=DEFAULT_RTK_CSV, help="RTK 表 (默认: 本目录的 GP65/GP13 表)")
+    parser.add_argument("--frame", default="new_cs", choices=sorted(FRAME_COLUMNS))
+    args = parser.parse_args(argv)
+
+    table = [row for row in load_rtk_table(args.csv) if args.frame in row["frames"]]
+    gps = read_yaml_du_gps(args.yaml)
+    print(f"{'DU':>6}  {'RTK点':>8}  {'x_North':>10}  {'y_East':>10}  {'z_Height':>9}")
+    for du_id, (lat, lon, _alt) in sorted(gps.items()):
+        row = nearest_rtk_point(lat, lon, table)
+        x, y, z = row["frames"][args.frame]
+        print(f"{du_id:>6}  {row['point']:>8}  {x:>10.3f}  {y:>10.3f}  {z:>9.3f}")
+    print(f"\n{len(gps)} 个 DU, frame={args.frame}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
