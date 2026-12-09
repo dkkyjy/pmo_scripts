@@ -60,7 +60,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import uproot
@@ -78,6 +78,7 @@ from readroot.common import (
     build_synthetic_gps_times,
     build_time_map_and_du_ids,
     build_yaml,
+    du_gps_from_run_tree,
     find_coreas_companion,
     find_event_tree_key,
     find_tree_key,
@@ -291,13 +292,16 @@ def read_coreas_file(
 
     # --- Run-level companions (single entry): DU layout / site / efield config ---
     run_tree = _collection_or_tree(root_file, RUN_TREE)
+    run_source = root_file if run_tree is not None else None
     run_path = find_coreas_companion(file_path, "run_")
     if run_tree is None and run_path is not None:
-        run_tree = _collection_or_tree(uproot.open(run_path), RUN_TREE)
+        run_source = uproot.open(run_path)
+        run_tree = _collection_or_tree(run_source, RUN_TREE)
 
     det_pos_static: Dict[str, List[float]] = {}
     run_truth: Dict[str, Any] = {}
     site_config: Dict[str, Any] = {}
+    du_gps_run: Optional[Dict[str, List[float]]] = None
     t_bin_size = 0.0
     if run_tree is not None:
         import awkward as ak  # noqa: WPS433
@@ -307,6 +311,8 @@ def read_coreas_file(
             [*run_branches, *_TRUN_SCALAR_FIELDS], library="ak", entry_stop=1
         )
         origin_geoid = as_vector(run_arrays["origin_geoid"][0])
+        if run_source is not None:
+            du_gps_run = du_gps_from_run_tree(run_source)
         det_pos_static = _build_det_pos(
             ak.to_list(run_arrays["du_id"])[0], ak.to_list(run_arrays["du_xyz"])[0]
         )
@@ -419,6 +425,11 @@ def read_coreas_file(
             "truth": truth,
             "efield_config": efield_config,
         }
+        if du_gps_run:
+            # 只保留本事件出现过的天线, 与 ``time``/``signal`` 的键集合一致
+            du_gps = {du: du_gps_run[du] for du in list_du_id if du in du_gps_run}
+            if du_gps:
+                payload["du_gps"] = du_gps
         if with_signal:
             signal_map = signal_maps[index]
             if max_radius > 0.0 and det_pos_static:

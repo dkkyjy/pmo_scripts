@@ -224,6 +224,78 @@ def as_float(value) -> float:
     return float(np.asarray(value, dtype=float).reshape(-1)[0])
 
 
+# --------------------------------------------------------------------------- #
+# Per-DU GPS coordinates (latitude / longitude / altitude)
+#
+# Two different schemas, both optional:
+#   * real trigger ``teventadc``: jagged event branches ``gps_lat`` / ``gps_long`` /
+#     ``gps_alt`` — one value per triggered DU (the DU's own GPS module);
+#   * simulation: the run companion ``trun`` carries ``du_geoid`` =
+#     ``[lat_deg, lon_deg, alt_m]`` per DU.
+# Both map to ``{du_id: [lat, lon, alt]}`` and are written to the YAML as
+# ``du_gps`` only when present, so the schema stays backward compatible.
+# --------------------------------------------------------------------------- #
+GPS_EVENT_BRANCHES = ("gps_lat", "gps_long", "gps_alt")
+
+
+def has_event_du_gps(data) -> bool:
+    """True when already-read event arrays carry the three per-DU GPS branches."""
+    return all(branch in data for branch in GPS_EVENT_BRANCHES)
+
+
+def du_gps_from_event_arrays(data, du_id_list: List[List[int]]) -> List[Optional[Dict[str, List[float]]]]:
+    """Build per-event ``{du_id: [lat, lon, alt]}`` from ``teventadc`` gps_* branches.
+
+    Returns one entry per event, ``None`` where the branches carry no value.
+    """
+    lat_all = data["gps_lat"].tolist()
+    lon_all = data["gps_long"].tolist()
+    alt_all = data["gps_alt"].tolist()
+    out: List[Optional[Dict[str, List[float]]]] = []
+    for index, du_ids in enumerate(du_id_list):
+        gps: Dict[str, List[float]] = {}
+        for slot, du_id in enumerate(du_ids):
+            try:
+                gps[str(int(du_id))] = [
+                    float(lat_all[index][slot]),
+                    float(lon_all[index][slot]),
+                    float(alt_all[index][slot]),
+                ]
+            except (IndexError, TypeError, ValueError):
+                continue
+        out.append(gps or None)
+    return out
+
+
+def du_gps_from_run_tree(root_file) -> Optional[Dict[str, List[float]]]:
+    """Build ``{du_id: [lat, lon, alt]}`` from a ``trun`` tree's ``du_geoid``.
+
+    ``du_geoid`` is ``[lat_deg, lon_deg, alt_m]`` per DU (verified against
+    ``origin_geoid`` at the array centre). Returns ``None`` when the file has no
+    ``trun``/``du_geoid``.
+    """
+    key = find_tree_key(root_file, "trun")
+    if key is None:
+        return None
+    tree = root_file[key]
+    if "du_geoid" not in tree.keys():
+        return None
+    arrays = tree.arrays(["du_id", "du_geoid"], library="ak")
+    if len(arrays) == 0:
+        return None
+    # 真值 trun 通常是 1 个 entry + 向量分支; 合成/旧文件可能是每根天线 1 个 entry
+    du_ids = np.concatenate([np.atleast_1d(np.asarray(v)) for v in arrays["du_id"]])
+    geoid = np.concatenate(
+        [np.atleast_2d(np.asarray(v, dtype=float)) for v in arrays["du_geoid"]]
+    )
+    if len(du_ids) != len(geoid) or geoid.shape[1] != 3:
+        return None
+    gps: Dict[str, List[float]] = {}
+    for du_id, row in zip(du_ids, geoid):
+        gps[str(int(du_id))] = [float(row[0]), float(row[1]), float(row[2])]
+    return gps or None
+
+
 def build_yaml(payloads: List[EventPayload], base_name: str) -> YamlData:
     """Key per-event payloads by ``event_number`` and stamp the source file."""
     data: YamlData = {}

@@ -31,7 +31,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import uproot
@@ -39,10 +39,14 @@ import uproot
 from logger_config import logger
 from readroot.common import (
     DATETIME_FORMAT,
+    GPS_EVENT_BRANCHES,
     EventPayload,
     YamlData,
     build_synthetic_gps_times,
     build_time_map_and_du_ids,
+    du_gps_from_event_arrays,
+    du_gps_from_run_tree,
+    find_coreas_companion,
     find_event_tree_key,
     format_event_datetime,
     mkdir as shared_mkdir,
@@ -56,6 +60,7 @@ DuIdList = List[List[int]]
 GpsTimeList = List[List[int]]
 DuNanosecondList = List[List[int]]
 TraceMaxValueList = List[List[int]]
+DuGpsList = List[Optional[Dict[str, List[float]]]]
 ReadTraceResult = Tuple[
     RunNumberList,
     EventNumberList,
@@ -67,6 +72,7 @@ ReadTraceResult = Tuple[
     TraceMaxValueList,
     TraceMaxValueList,
     TraceMaxValueList,
+    DuGpsList,
 ]
 EventPayload = Dict[str, Any]
 YamlData = Dict[str, EventPayload]
@@ -194,21 +200,22 @@ def read_file_du_time_ns(file_name: str, left: int, right: int) -> ReadTraceResu
     key_name, tree_kind = find_event_tree_key(list(root_file.keys()), file_name)
     events = root_file[key_name]
 
+    has_du_gps = all(branch in events.keys() for branch in GPS_EVENT_BRANCHES)
     if tree_kind == "teventadc":
-        data = events.arrays(
-            [
-                "run_number",
-                "event_number",
-                "du_id",
-                "gps_time",
-                "du_nanoseconds",
-                "trace_0",
-                "trace_1",
-                "trace_2",
-                "trace_3",
-            ],
-            library="np",
-        )
+        branches = [
+            "run_number",
+            "event_number",
+            "du_id",
+            "gps_time",
+            "du_nanoseconds",
+            "trace_0",
+            "trace_1",
+            "trace_2",
+            "trace_3",
+        ]
+        if has_du_gps:
+            branches.extend(GPS_EVENT_BRANCHES)
+        data = events.arrays(branches, library="np")
         gps_time_list = data["gps_time"].tolist()
         trace_f_list, trace_x_list, trace_y_list, trace_z_list = _read_teventadc_traces(
             data
@@ -250,6 +257,24 @@ def read_file_du_time_ns(file_name: str, left: int, right: int) -> ReadTraceResu
         right,
     )
 
+    if tree_kind == "teventadc":
+        du_gps_list = (
+            du_gps_from_event_arrays(data, du_id_list) if has_du_gps
+            else [None] * len(du_id_list)
+        )
+    else:
+        du_gps_run = None
+        run_path = find_coreas_companion(file_name, "run_")
+        if run_path is not None:
+            with uproot.open(run_path) as run_file:
+                du_gps_run = du_gps_from_run_tree(run_file)
+        # run 表覆盖整次运行, 只保留本事件出现的天线 (键集合与 du_id/time 一致)
+        du_gps_list = [
+            {str(int(du)): du_gps_run[str(int(du))] for du in ids if str(int(du)) in du_gps_run}
+            or None
+            for ids in du_id_list
+        ] if du_gps_run else [None] * len(du_id_list)
+
     return (
         run_number_list,
         event_number_list,
@@ -261,6 +286,7 @@ def read_file_du_time_ns(file_name: str, left: int, right: int) -> ReadTraceResu
         ytrace_adc_maxvalue_list,
         ztrace_adc_maxvalue_list,
         squared_sum_max_list,
+        du_gps_list,
     )
 
 
@@ -273,6 +299,7 @@ def build_event_payload(
     trace_adc_maxvalue: List[int],
     index: int,
     file_path: str,
+    du_gps: Optional[Dict[str, List[float]]] = None,
 ) -> EventPayload:
     """Build one event payload with per-DU amplitude values.
 
@@ -290,7 +317,7 @@ def build_event_payload(
     gps_time = gps_times[2]
     datetime_str = format_event_datetime(gps_times)
 
-    return {
+    payload = {
         "run_number": run_number,
         "event_number": event_number,
         "datetime": datetime_str,
@@ -301,6 +328,9 @@ def build_event_payload(
         "file": file_path,
         "index": int(index),
     }
+    if du_gps:
+        payload["du_gps"] = du_gps
+    return payload
 
 
 def cal_dict_du_ns(
@@ -312,6 +342,7 @@ def cal_dict_du_ns(
     data_dict: YamlData,
     trace_adc_maxvalue_list: TraceMaxValueList,
     file_path: str = "",
+    du_gps_list: Optional[DuGpsList] = None,
 ) -> None:
     """Pack DU nanoseconds and amplitudes for each event into ``data_dict``."""
     for index, du_ids in enumerate(du_id_list):
@@ -326,6 +357,7 @@ def cal_dict_du_ns(
                 trace_adc_maxvalue=trace_adc_maxvalue_list[index],
                 index=index,
                 file_path=file_path,
+                du_gps=du_gps_list[index] if du_gps_list else None,
             )
             data_dict[str(payload["event_number"])] = payload
 
@@ -351,6 +383,7 @@ def process_single_file(
             ytrace_adc_maxvalue_list,
             ztrace_adc_maxvalue_list,
             xytrace_adc_maxvalue_list,
+            du_gps_list,
         ) = read_file_du_time_ns(file_path, left, right)
 
         channel_map = {
@@ -372,6 +405,7 @@ def process_single_file(
             data_dict,
             maxvalue_list,
             file_name,
+            du_gps_list,
         )
     except Exception as exc:
         logger.warning(f"Error processing file {file_path}, skipping: {exc}")
