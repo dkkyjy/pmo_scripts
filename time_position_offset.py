@@ -1,16 +1,15 @@
 """
-时间/探测器位置标定模块（独立子程序，默认启用，--skip-offset 跳过）。
+探测器位置标定 + 时间窗查询（独立子程序）。
 
 读取 calibration/jul24_locked_xyz_additive_utc.csv（时间窗 + 每 DU 的
-加性时间偏移 ns 与位置偏移 m）。对输入数据按每个事例的 GPS 时间码选择
-最接近的时间窗，把标定值**正向**加到 DU 触发时间（整数 ns）和探测器坐标上。
+加性时间偏移 ns 与位置偏移 m）。
 
 两条使用路径：
   1) main.py（PWM/SWM 生产线）:
-       apply_calibration(matching_file, det_pos_file, offset_csv)
-       -> 写出 <matching>.toffset.yaml 与 <det_pos>.toffset.txt，返回新路径。
-       由于各阶段缓存签名含 matching_file / det_pos_file，标定开关切换时
-       缓存会自动失效，无需改动任何现有函数。
+       apply_position_offsets(det_pos_file, offset_csv)
+       -> 每 DU 取各窗口位置偏移的均值加在坐标上, 写出 <det_pos>.toffset.txt。
+       **不再处理时间偏移**: 生产链的时间标定由 loop.py 调
+       calibration/time_calibration.py 单独完成。
   2) reconstruction_candidate.efield_recons_from_efield_PWF:
        load_offset_windows + select_window 取单事件最近窗口，直接对
        du_nanoseconds 与 DU 坐标加偏移（见该文件内的标定块）。
@@ -22,7 +21,6 @@
 import os
 import csv
 import numpy as np
-import yaml
 from datetime import datetime
 from logger_config import logger
 
@@ -105,16 +103,10 @@ def _write_fallback(path, content):
         return path
 
 
-def apply_calibration(matching_file, det_pos_file, offset_csv=DEFAULT_OFFSET_CSV):
-    """
-    对 readroot 产出的 Trigger YAML 与 DU 坐标文件施加标定。
+def apply_position_offsets(det_pos_file, offset_csv=DEFAULT_OFFSET_CSV):
+    """把每 DU 的位置偏移均值加在 DU 坐标上, 写出 ``<det_pos>.toffset.txt``。
 
-    - 时间：逐事例按 gps_time 选最接近窗口，该 DU 的 time 列表每个值
-      正向加 dt_ns 并取整（下游解析器要求整数 ns）；
-    - 坐标：每 DU 取所有窗口位置偏移的均值，正向加在坐标上，写出新的
-      det-pos 文件（'ID x y z' 文本格式）。
-
-    返回 (calibrated_yaml, calibrated_det_pos, stats)。
+    时间偏移不在这里处理（见模块 docstring）。返回 ``(calibrated_det_pos, stats)``。
     """
     from find_event.io import load_data_from_file
 
@@ -135,54 +127,9 @@ def apply_calibration(matching_file, det_pos_file, offset_csv=DEFAULT_OFFSET_CSV
     calibrated_det_pos = _write_fallback(
         det_pos_file + ".toffset.txt", "\n".join(out_pos_lines) + "\n")
 
-    # ---------- 时间 ----------
-    with open(matching_file) as f:
-        payload = yaml.load(f, Loader=yaml.FullLoader)
-    if not isinstance(payload, dict):
-        raise ValueError(f"无法解析输入 YAML: {matching_file}")
-
-    n_events = n_time = 0
-    max_dist = 0.0
-    window_use = {}
-    for key, item in payload.items():
-        if not isinstance(item, dict):
-            continue
-        gps = item.get("gps_time")
-        time_map = item.get("time")
-        if gps is None or not isinstance(time_map, dict):
-            continue
-        n_events += 1
-        wi, dist = select_window(float(gps) - GPS_UTC_OFFSET, windows)
-        max_dist = max(max_dist, dist)
-        window_use[wi] = window_use.get(wi, 0) + 1
-        if wi < 0:
-            continue
-        dus = windows[wi][2]
-        new_map = {}
-        for du, tval in time_map.items():
-            off = dus.get(int(du))
-            if off is None:
-                new_map[du] = tval
-                continue
-            # 保持输入形状: readroot 现在写标量 {du: t}; 旧数据可能是 [t] 列表。
-            # 一律写成列表会让下游 check_causality_strict 拿到 list, 减法直接 TypeError。
-            if isinstance(tval, (list, tuple)):
-                new_map[du] = [int(round(float(t) + off[0])) for t in tval]
-                n_time += len(tval)
-            else:
-                new_map[du] = int(round(float(tval) + off[0]))
-                n_time += 1
-        item["time"] = new_map
-
-    out_yaml = os.path.splitext(matching_file)[0] + ".toffset.yaml"
-    calibrated_yaml = _write_fallback(out_yaml, yaml.dump(payload))
-
-    stats = dict(n_events=n_events, n_time_applied=n_time, n_pos_applied=n_pos,
-                 n_windows=len(windows), max_window_distance_s=max_dist,
-                 windows_used=len(window_use))
+    stats = dict(n_pos_applied=n_pos, n_windows=len(windows))
     logger.info(
-        f"[Offset calibration] events={n_events}, time offsets applied={n_time}, "
-        f"position offsets on {n_pos} DUs, max window distance={max_dist:.1f}s, "
-        f"windows used={len(window_use)}/{len(windows)} -> {calibrated_yaml}, {calibrated_det_pos}"
+        f"[Position offsets] applied on {n_pos} DUs "
+        f"(mean over {len(windows)} windows) -> {calibrated_det_pos}"
     )
-    return calibrated_yaml, calibrated_det_pos, stats
+    return calibrated_det_pos, stats

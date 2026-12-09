@@ -29,7 +29,7 @@ trigger 的 TTree 类型由 `readroot/common.py` 的 `find_event_tree_key` 自�
 ├── loop.py                     # 批量驱动：按时间范围生成并执行 read + main 命令
 ├── main.py                     # 单文件分析主入口：calibration → matching → fingerprint → PWM → 定制化筛选 → SWM → PWM
 ├── logger_config.py            # 统一日志配置（loguru）
-├── time_position_offset.py     # 时间/位置标定子程序（apply_calibration，默认启用）
+├── time_position_offset.py     # 探测器位置标定子程序（apply_position_offsets，默认启用；时间标定见 calibration/）
 ├── du_pair_theoretical.py      # 由坐标文件生成/加载 DU 对理论时间差
 ├── readroot/
 │   ├── common.py               # TTree 识别、时间映射、YAML 读写等公共函数
@@ -105,10 +105,10 @@ python loop.py --reader starshape \
    （板载 GPS ~330 m，500 m 间距下会复用邻居的记录并告警）；
 3. 时间标定步骤：`calibration/time_calibration.py` 用每个事例自带的 `datetime` 选标定窗口，
    把 `_position.yaml` 的 `time` 换成标定后的值，写出 **`_toffset.yaml`**；
-4. `main.py` 以 `_toffset.yaml` 为输入，带 `--skip-offset`（时间偏移只施加一次；坐标来自
-   RTK，不再叠加 CSV 的位置偏移）与 `--det-pos-from-yaml`（从 YAML 的 `du_xyz` 派生坐标表）。
-   显式 `--det-pos` 优先；`--skip-position` / `--skip-time-calibration` 或对应步骤失败时
-   回落到 `main.py` 自己的标定；
+4. `main.py` 以 `_toffset.yaml` 为输入，带 `--skip-offset`（跳过 CSV 的位置偏移：坐标以 RTK
+   记录为准）与 `--det-pos-from-yaml`（从 YAML 的 `du_xyz` 派生坐标表）。**`main.py` 不再处理
+   时间偏移**——时间标定只在这一步之前做一次。显式 `--det-pos` 优先；`--skip-position` /
+   `--skip-time-calibration` 或对应步骤失败时回落到 `main.py`（坐标用默认表，时间保持原值）；
 5. 把当日产生的 PNG 合并为同名 PDF（需 Pillow）。
 
 常用参数：
@@ -124,7 +124,7 @@ python loop.py --reader starshape \
 | `--limit` | `0` | 限制处理文件数（0=全部） |
 | `--skip-read` | 关 | 跳过 read 阶段 |
 | `--skip-position` | 关 | 跳过 rtk 位置步骤（不写 `_position.yaml`） |
-| `--skip-time-calibration` | 关 | 跳过时间标定步骤（不写 `_toffset.yaml`；`main.py` 自己标定） |
+| `--skip-time-calibration` | 关 | 跳过时间标定步骤（不写 `_toffset.yaml`；事例保持原始时间，`main.py` 不再补标） |
 | `--only-read` | 关 | 只跑 read 阶段，不跑 `main.py` |
 | `--with-signal` | 关 | 读取波形/幅值，并让 `main.py` 处理信号 |
 | `--left` / `--right` | `0` / `512` | `read_trace`（trigger）与 coreas reader 的采样窗口区间；starshape 无窗口概念，不透传 |
@@ -138,7 +138,7 @@ python loop.py --reader starshape \
 | `--min-detectors` | `5` | 匹配阶段最少探测器数，转发给 `main.py` |
 | `--skip-footprint` | coreas/starshape 下默认关 | 跳过定制化 footprint 形状筛选（trigger 默认启用；sim 默认跳过，见下文差异说明） |
 | `--skip-ringcut` | coreas/starshape 下默认关 | 跳过定制化 d_max ring cut（trigger 默认启用；sim 默认跳过，见下文差异说明） |
-| `--skip-offset` | 关 | 跳过时间/位置标定（默认启用） |
+| `--skip-offset` | 关 | 跳过**位置**标定（默认启用；时间偏移由时间标定步骤负责） |
 | `--offset-csv` | `./calibration/jul24_locked_xyz_additive_utc.csv` | 标定 CSV 路径 |
 
 `--skip-matching` 与 `--skip-fingerprint` 默认值随 `--reader` 推导：
@@ -204,7 +204,7 @@ python main.py ../Reco_Dir/2025/01/01/Trigger_xxx.yaml \
 | `--skip-footprint` | 关 | 跳过 PWM→SWM 之间的 footprint 形状筛选 |
 | `--skip-ringcut` | 关 | 跳过 PWM→SWM 之间的 d_max ring cut |
 | `--skip-pwf-refine` | 关 | 跳过 PWM 方向的 PWF 精修（默认启用：把 PWM 方向反射到 `zenith≤90` 后，对同一组成对平面波残差重新最小化；消除 PWM 的镜像解（`zenith>90`）与残余天顶偏差） |
-| `--skip-offset` | 关 | 跳过时间/位置标定 |
+| `--skip-offset` | 关 | 跳过**位置**标定（时间偏移在 loop 的时间标定步骤里处理） |
 | `--offset-csv` | `./calibration/jul24_locked_xyz_additive_utc.csv` | 标定 CSV 路径 |
 
 ## 三者（trigger / coreas / starshape）刻意差异
@@ -237,13 +237,13 @@ cut；即便显式给 `--det-pos` 也不会重新启用。
 （列：`window_start_utc, window_end_utc, DU_ID, time_offset_add_ns, x_offset_m,
 y_offset_m, z_offset_m`），对 trigger 数据施加标定：
 
-- **时间**：逐事例按 `gps_time`（`gps_time - GPS_UTC_OFFSET`，`GPS_UTC_OFFSET=18`）
-  选择最接近的时间窗，对该 DU 的触发时间**正向**加 `time_offset_add_ns` 并取整；
+- **时间**：不再由 `main.py` 施加。`loop.py` 的时间标定步骤用
+  `calibration/time_calibration.py` 按事例 `datetime`（UTC）选窗并加 `time_offset_add_ns`，
+  产出 `_toffset.yaml`；直接跑 `main.py` 时输入 YAML 的 `time` 会被当作已标定。
 - **坐标**：每个 DU 取所有窗口位置偏移的均值，正向加在坐标上。
 
-`apply_calibration(matching_file, det_pos_file, offset_csv)` 产出
-`<matching>.toffset.yaml` 与 `<det_pos>.toffset.txt` 并作为后续阶段的输入
-（缓存签名含文件路径，标定开关切换时缓存自动失效）。
+`apply_position_offsets(det_pos_file, offset_csv)` 只产出 `<det_pos>.toffset.txt`
+（缓存签名含该路径，开关切换时缓存自动失效）。
 
 标定默认启用，且**仅对 trigger 布局生效**：coreas/starshape 的坐标逐事件内嵌于
 matching YAML、`gps_time` 为合成值，`main.py` 会自动跳过标定。`--skip-offset`
@@ -266,7 +266,7 @@ Trigger_xxx.yaml                    # read 阶段产出（含 time、du_id）
 ```
 
 - `<fig_prefix>` 即 `--fig_name`（默认去 `.yaml` 的文件名）。
-- trigger 布局下，标定会先生成 `Trigger_xxx.toffset.yaml` / `<det_pos>.toffset.txt`。
+- trigger 布局下，位置标定会先生成 `<det_pos>.toffset.txt`（YAML 不再被改写）。
 - `--skip-footprint` / `--skip-ringcut` 均开启时跳过定制化筛选；否则
   `find_event/shower_footprint_filter.py` 写出诊断 CSV
   (`<fig_prefix>_footprint_filter_diagnostics.csv`) 与散点图

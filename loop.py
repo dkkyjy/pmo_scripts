@@ -809,7 +809,7 @@ def process_date(task: TaskSpec) -> TaskResult:
                 )
         if not do_run or os.path.exists(calibrated_yaml):
             main_input_yaml = calibrated_yaml
-            # 时间偏移已在上面施加过; main.py 不能再标一次(位置偏移一并跳过, 坐标来自 RTK)
+            # main 不再处理时间偏移; 这里跳过的是 CSV 的位置偏移(RTK 坐标为准)
             skip_offset = True
             logger.info(f"main.py will consume the time-calibrated YAML: {calibrated_yaml}")
 
@@ -951,7 +951,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--skip-time-calibration",
         action="store_true",
         help="skip the time_calibration step (_position.yaml -> _toffset.yaml); "
-             "main.py then applies the offsets itself",
+             "main.py no longer applies time offsets, so events then keep their raw times",
     )
     ap.add_argument(
         "--only-read",

@@ -17,8 +17,7 @@ file is the agent map: what breaks, what is intentional, what will bite you.
 
 ```
 ROOT ──readroot/read_*.py──► <out>/<date|coreas|starshape>/<stem>[_CH].yaml
-      ──(trigger only) time_position_offset.apply_calibration──► <stem>.toffset.yaml
-                                                                <det_pos>.toffset.txt
+      ──(trigger only) time_position_offset.apply_position_offsets──► <det_pos>.toffset.txt
       ──main.py──► _matched.yaml ──► _matched_fingerprint.yaml
                 ──► _matched_fingerprint_PWM.yaml
                 ──► (in-memory cuts) ──► _matched_fingerprint_SWM.yaml ──► PWM again
@@ -32,11 +31,11 @@ Stage table (functions inside `main.py` `main()`):
 | # | Stage | Call site | Artifact |
 |---|-------|-----------|----------|
 | 0 | layout detect (`det_pos` per event? `truth` block = simulation) | `main.py` `_load_det_pos_by_event` | — |
-| 0b | calibration (trigger only) | `apply_calibration` inside `main()` | `*.toffset.yaml`, `*.toffset.txt` |
+| 0b | position offsets (trigger only) | `apply_position_offsets` inside `main()` | `*.toffset.txt` (the YAML is no longer rewritten; time offsets are not applied here) |
 | 1 | causality matching | `run_matching_stage` | `_matched.yaml` |
 | 2 | fingerprint | `run_fingerprint_stage` | `_matched_fingerprint.yaml` |
 | 2b | rtk positions (loop.py only, after the read stage) | `calibration/rtk_positions.py` | `<stem>_position.yaml` (`du_xyz` per DU, copied verbatim from the `new_cs` columns of `calibration/GRAND_GP65_RTK_positions_with13.csv`). The record per DU comes from the `du_id -> xyz` table `position/_gp65_rtksort.txt` (`--layout`), whose `(x, -y)` matches the CSV within 1 m for 66/68 points; DUs missing there fall back to `du_gps` nearest-neighbour and are logged |
-| 2c | time calibration (loop.py only) | `calibration/time_calibration.py` | `<stem>_toffset.yaml` (`time` calibrated from each event's `datetime`); `main.py` consumes it with `--skip-offset` + `--det-pos-from-yaml`, so offsets are applied once |
+| 2c | time calibration (loop.py only) | `calibration/time_calibration.py` | `<stem>_toffset.yaml` (`time` calibrated from each event's `datetime`, the only place time offsets are applied); `main.py` consumes it with `--skip-offset` + `--det-pos-from-yaml` |
 | 3 | PWM + PWF refine | `run_pwm_stage` | `_PWM.yaml` |
 | 4 | footprint + ring cut (memory only) | `apply_customized_cuts` | diagnostics CSV/PNG |
 | 5 | SWM | `run_swm_stage` | `_SWM.yaml` |
@@ -176,7 +175,7 @@ options; `--max-radius` is `coreas`-only.
 | `reconstruction_candidate/reconstruction_common.py` | path constants (`efield_rec_dir`, a CWD-relative literal; `DU_POS_TABLE` / `DU_ROTATION_FILE` / `_PARAM_DIR` with env overrides), plus `gps_to_lst` / `rotation_m` / `calculate_energy_fluence_and_error`; imports no sibling layer |
 | `reconstruction_candidate/reconstruction_antenna.py` | antenna response (EFL / ADC→Voc), the `REfile_grand` cache (loaded lazily), `tukey_wind`, and the DU rotation-table reader `read_du_rotation_angles`; the 30–250 MHz band is written inline, there is no band constant |
 | `reconstruction_candidate/reconstruction_io.py` | ROOT reading (`read_root_file_from_path`, `readroot` fallback), `_read_du_position_table`, `causality_filter` (writes a per-event-per-process temp file), `_COREAS_TRUTH_TREES` |
-| `time_position_offset.py` | `apply_calibration`; `DEFAULT_OFFSET_CSV` is module-anchored (CWD-independent) |
+| `time_position_offset.py` | `apply_position_offsets` (position offsets only) + `load_offset_windows`/`select_window` (used by the ADF path and `calibration/time_calibration.py`); `DEFAULT_OFFSET_CSV` is module-anchored (CWD-independent) |
 
 Docs status: `README.md` is the authoritative deep dive (Chinese) — read it before changing
 CLI behavior — but it is stale in places: `--offset-csv` is `None` in both CLIs with the real

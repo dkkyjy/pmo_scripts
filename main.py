@@ -187,7 +187,8 @@ def parse_args(argv):
         dest="skip_offset",
         default=False,
         action="store_true",
-        help="Skip the time/position offset calibration from the calibration CSV (enabled by default).",
+        help="Skip the detector position offset calibration from the calibration CSV "
+             "(enabled by default; time offsets are applied by loop.py's time-calibration step, not here).",
     )
     parser.add_argument(
         "--offset-csv",
@@ -1163,16 +1164,16 @@ def main(
 
     if is_trigger_layout:
         if skip_offset:
-            logger.info("Offset calibration skipped (--skip-offset)")
+            logger.info("Position offset calibration skipped (--skip-offset)")
         else:
-            # Step 0: 时间/探测器位置标定（trigger 数据默认启用；--skip-offset 跳过）
-            # 独立子程序见 time_position_offset.py：按每个事例的 gps_time 选最接近的
-            # 标定时间窗，正向修正 DU 触发时间(整数 ns)与探测器坐标；产出新的 YAML
-            # 与 det-pos 文件（其文件签名自动使既有缓存失效，无需改动任何现有函数）。
-            from time_position_offset import apply_calibration, DEFAULT_OFFSET_CSV
-            matching_file, det_pos_file, _offset_stats = apply_calibration(
-                matching_file, det_pos_file, offset_csv or DEFAULT_OFFSET_CSV)
-            logger.info(f"Calibrated inputs: matching_file={matching_file}, det_pos_file={det_pos_file}")
+            # Step 0: 只修正探测器坐标（trigger 数据默认启用；--skip-offset 跳过）。
+            # 时间偏移不在这里处理: 生产链由 loop.py 的 time_calibration 步骤负责,
+            # 输入 YAML 的 time 已经是标定后的值。det-pos 换成 .toffset.txt 后其文件
+            # 签名变化, 既有缓存会自动失效。
+            from time_position_offset import apply_position_offsets, DEFAULT_OFFSET_CSV
+            det_pos_file, _offset_stats = apply_position_offsets(
+                det_pos_file, offset_csv or DEFAULT_OFFSET_CSV)
+            logger.info(f"Applied position offsets: det_pos_file={det_pos_file}")
     elif is_simulation and detector_positions_by_event is None:
         logger.info(
             "Simulation YAML {} carries no per-event det_pos; using the static "

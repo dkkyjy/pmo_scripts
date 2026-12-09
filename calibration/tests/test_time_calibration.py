@@ -144,29 +144,23 @@ def test_calibrate_yaml_times_writes_file_and_keeps_fields(tmp_path):
     assert data["1"]["time"] == {"7": 1005}
 
 
-def test_matches_apply_calibration_on_real_table(tmp_path):
-    """与 pipeline 的 apply_calibration 用同一窗口/同一偏移（真实标定表）。"""
+def test_matches_the_offset_table_on_real_csv():
+    """用真实标定表: 窗口与偏移必须与 load_offset_windows/select_window 一致。"""
     import time_position_offset as tpo
 
     moment = datetime(2026, 7, 24, 13, 10, tzinfo=timezone.utc)
-    gps = int(moment.timestamp()) + tpo.GPS_UTC_OFFSET
-    src = tmp_path / "ev.yaml"
-    yaml.dump({"1": {"datetime": "2026-07-24T13:10:00", "gps_time": gps,
-                     "du_id": ["103", "109"], "time": {"103": 1000, "109": 2000}}},
-              open(src, "w"))
-    det_pos = tmp_path / "pos.txt"
-    det_pos.write_text("103 0 0 0\n109 0 0 0\n")
+    windows = tpo.load_offset_windows(tpo.DEFAULT_OFFSET_CSV)
+    index, distance = tpo.select_window(moment.timestamp(), windows)
+    assert distance == 0.0                      # 13:10 UTC 落在某个窗口内
+    dus = windows[index][2]
 
-    out_yaml, _out_pos, _stats = tpo.apply_calibration(str(src), str(det_pos),
-                                                       tpo.DEFAULT_OFFSET_CSV)
-    pipeline = yaml.safe_load(open(out_yaml))["1"]["time"]
-
-    out = tc.calibrate_time("2026-07-24T13:10:00", {"103": 1000, "109": 2000})
-    assert out == {"103": pipeline["103"], "109": pipeline["109"]}
+    raw = {"103": 1000, "109": 2000}
+    out = tc.calibrate_time("2026-07-24T13:10:00", raw)
+    assert out == {du: round(raw[du] + dus[int(du)][0]) for du in raw}
 
 
 def test_window_selection_uses_event_datetime_utc(tmp_path):
-    """选窗按 datetime(UTC)，不去减 GPS_UTC_OFFSET —— 与 apply_calibration 相差 18 s。
+    """选窗按 datetime(UTC)，不去减 GPS_UTC_OFFSET（ADF 路径用的是后者，差 18 s）。
 
     两个窗口相隔 10 s、偏移不同; 事件时间落在"datetime 选 A 窗口、gps-18 选 B 窗口"的
     区间里, 断言本模块选 A(文档声明的语义), 同时钉住这 18 s 差异不是意外。
