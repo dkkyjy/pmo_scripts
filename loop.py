@@ -77,6 +77,7 @@ class TaskSpec:
     skip_offset: bool = False
     offset_csv: str | None = None
     skip_position: bool = False
+    skip_time_calibration: bool = False
 
 
 TaskResult = Tuple[str, int]
@@ -232,6 +233,7 @@ def make_tasks_for_file_paths(
             max_events=args.max_events,
             max_radius=args.max_radius,
             skip_position=args.skip_position,
+            skip_time_calibration=args.skip_time_calibration,
             skip_footprint=args.skip_footprint,
             skip_ringcut=args.skip_ringcut,
             skip_offset=args.skip_offset,
@@ -498,6 +500,43 @@ def make_position_command(
     return cmd
 
 
+def time_calibrated_path(source_yaml: str) -> str:
+    """``<stem>_position.yaml`` (或 ``<stem>.yaml``) -> ``<stem>_toffset.yaml``."""
+    for suffix in ("_position.yaml", ".yaml"):
+        if source_yaml.endswith(suffix):
+            return source_yaml[: -len(suffix)] + "_toffset.yaml"
+    return source_yaml + "_toffset.yaml"
+
+
+def make_time_calibration_command(
+    file_path: str,
+    date: str,
+    out_dir_base: str,
+    with_signal: bool = False,
+    channel: str = "X",
+    reader: str = "trigger",
+    csv_path: str | None = None,
+) -> list[str]:
+    """Construct the command that time-calibrates ``<stem>_position.yaml``.
+
+    Output is ``<stem>_toffset.yaml`` (same event payloads, ``time`` replaced); main.py
+    then runs on it with ``--skip-offset`` so the offsets are not applied twice.
+    """
+    position_yaml = position_yaml_path(
+        matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
+    )
+    cmd = [
+        sys.executable,
+        "calibration/time_calibration.py",
+        position_yaml,
+        "--output",
+        time_calibrated_path(position_yaml),
+    ]
+    if csv_path:
+        cmd += ["--csv", csv_path]
+    return cmd
+
+
 def make_main_command(
     file_path: str,
     date: str,
@@ -514,10 +553,12 @@ def make_main_command(
     skip_offset: bool = False,
     offset_csv: str | None = None,
     det_pos_from_yaml: bool = False,
+    matching_file: str | None = None,
 ) -> list[str]:
     """Construct the command for: python main.py Reco_Dir/yyyy/mm/dd/Trigger_xxx.yaml yyyy-mm-dd --out-dir-base"""
 
-    matching_file = matching_yaml_path(file_path, date, out_dir_base, with_signal, channel)
+    if matching_file is None:
+        matching_file = matching_yaml_path(file_path, date, out_dir_base, with_signal, channel)
     file_name = os.path.basename(file_path).replace(".root", "")
 
     cmd = [
@@ -752,6 +793,36 @@ def process_date(task: TaskSpec) -> TaskResult:
             use_yaml_xyz = True
             logger.info(f"main.py will use RTK coordinates from {position_yaml}")
 
+    # ── rtk 之后、main 之前: 时间标定 _position.yaml -> _toffset.yaml ──────
+    calibrated_yaml = time_calibrated_path(position_yaml)
+    main_input_yaml = None          # None => main.py 用 <stem>.yaml(自己标定)
+    if task.skip_time_calibration:
+        logger.info(f"Skipping time calibration for {file_path} (--skip-time-calibration)")
+    else:
+        time_cal_cmd = make_time_calibration_command(
+            file_path, date, out_dir_base, with_signal, channel, reader,
+            csv_path=offset_csv,
+        )
+        logger.info(f"{' '.join(time_cal_cmd)}")
+        if do_run:
+            try:
+                p = subprocess.run(time_cal_cmd, check=False)
+                if p.returncode != 0:
+                    logger.warning(
+                        f"time_calibration failed for {file_path} with exit {p.returncode}; "
+                        "falling back to main.py's own offset calibration"
+                    )
+            except FileNotFoundError:
+                logger.warning(
+                    f"Executable not found when running: {time_cal_cmd[0]}; "
+                    "falling back to main.py's own offset calibration"
+                )
+        if not do_run or os.path.exists(calibrated_yaml):
+            main_input_yaml = calibrated_yaml
+            # 时间偏移已在上面施加过; main.py 不能再标一次(位置偏移一并跳过, 坐标来自 RTK)
+            skip_offset = True
+            logger.info(f"main.py will consume the time-calibrated YAML: {calibrated_yaml}")
+
     if only_read:
         logger.info(f"Skipping main.py for {file_path} (only-read)")
     else:
@@ -766,6 +837,7 @@ def process_date(task: TaskSpec) -> TaskResult:
             force_recompute,
             det_pos_for_main,
             det_pos_from_yaml=use_yaml_xyz,
+            matching_file=main_input_yaml,
             min_detectors=min_detectors,
             skip_footprint=skip_footprint,
             skip_ringcut=skip_ringcut,
@@ -884,6 +956,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--skip-position",
         action="store_true",
         help="skip the rtk_positions step (du_gps -> du_xyz, <stem>_position.yaml)",
+    )
+    ap.add_argument(
+        "--skip-time-calibration",
+        action="store_true",
+        help="skip the time_calibration step (_position.yaml -> _toffset.yaml); "
+             "main.py then applies the offsets itself",
     )
     ap.add_argument(
         "--only-read",
