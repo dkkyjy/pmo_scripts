@@ -98,8 +98,18 @@ python loop.py --reader starshape \
 1. read 阶段：trigger 用 `readroot/read_header.py`（`--with-signal` 时改用
    `readroot/read_trace.py`）；`--reader coreas` 用 `readroot/read_coreas.py`，
    `--reader starshape` 用 `readroot/read_starshape.py`；
-2. `main.py`；
-3. 把当日产生的 PNG 合并为同名 PDF（需 Pillow）。
+2. rtk 位置步骤：`calibration/rtk_positions.py` 按 `--layout`（默认
+   `position/_gp65_rtksort.txt`）的 `du_id → xyz` 跨接到 CSV 记录（布局表 `(x, -y)` 与 CSV
+   `new_cs` 只差 y 反号，残差 <5 m 才算命中），写出 `_position.yaml`；每根天线的 `du_xyz`
+   就是该记录 `new_cs` 三列的原值（不旋转）。布局表里没有的 DU 才回落 `du_gps` 最近邻
+   （板载 GPS ~330 m，500 m 间距下会复用邻居的记录并告警）；
+3. 时间标定步骤：`calibration/time_calibration.py` 用每个事例自带的 `datetime` 选标定窗口，
+   把 `_position.yaml` 的 `time` 换成标定后的值，写出 **`_toffset.yaml`**；
+4. `main.py` 以 `_toffset.yaml` 为输入，带 `--skip-offset`（时间偏移只施加一次；坐标来自
+   RTK，不再叠加 CSV 的位置偏移）与 `--det-pos-from-yaml`（从 YAML 的 `du_xyz` 派生坐标表）。
+   显式 `--det-pos` 优先；`--skip-position` / `--skip-time-calibration` 或对应步骤失败时
+   回落到 `main.py` 自己的标定；
+5. 把当日产生的 PNG 合并为同名 PDF（需 Pillow）。
 
 常用参数：
 
@@ -113,6 +123,8 @@ python loop.py --reader starshape \
 | `--jobs` | `1` | 并行 worker 数 |
 | `--limit` | `0` | 限制处理文件数（0=全部） |
 | `--skip-read` | 关 | 跳过 read 阶段 |
+| `--skip-position` | 关 | 跳过 rtk 位置步骤（不写 `_position.yaml`） |
+| `--skip-time-calibration` | 关 | 跳过时间标定步骤（不写 `_toffset.yaml`；`main.py` 自己标定） |
 | `--only-read` | 关 | 只跑 read 阶段，不跑 `main.py` |
 | `--with-signal` | 关 | 读取波形/幅值，并让 `main.py` 处理信号 |
 | `--left` / `--right` | `0` / `512` | `read_trace`（trigger）与 coreas reader 的采样窗口区间；starshape 无窗口概念，不透传 |
