@@ -9,8 +9,12 @@
 
 标定表是 ``calibration/jul24_locked_xyz_additive_utc.csv``(列:
 ``window_start_utc, window_end_utc, DU_ID, time_offset_add_ns, x_offset_m, y_offset_m,
-z_offset_m``)。窗口选择与 ``time_position_offset.apply_calibration`` 完全一致
-(:func:`time_position_offset.select_window`), 因此这里是那条链路的"逐事例函数版"。
+z_offset_m``)。窗口算法与 ``time_position_offset.apply_calibration`` 同一个
+(:func:`time_position_offset.select_window`), 但**时间基准差 18 s**: 这里按事例
+``datetime``(UTC) 选窗, 而 ``apply_calibration`` 用 ``gps_time - GPS_UTC_OFFSET``。
+实测 trigger 文件里 ``gps_time`` 就是 UTC epoch(与 ``datetime`` 逐秒相同), 所以两条路径
+在窗口边界 18 s 内可能选到不同窗口。CSV 列名是 ``window_start_utc``, 本模块按真 UTC 选窗;
+两者的统一需要另行确认 CSV 的时间基准。
 
 用法::
 
@@ -23,7 +27,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 import yaml
@@ -47,7 +51,9 @@ _DATETIME_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
 def _datetime_utc(value: Union[str, datetime, float, int]) -> float:
     """把事例时间统一成 Unix 秒(UTC)。字符串按 :data:`_DATETIME_FORMATS` 解析。"""
     if isinstance(value, datetime):
-        return (value.replace(tzinfo=None) - EPOCH).total_seconds()
+        if value.tzinfo is not None:          # 带时区的一律换成 UTC, 不能直接丢 tzinfo
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return (value - EPOCH).total_seconds()
     if isinstance(value, (int, float)):
         return float(value)
     text = str(value).strip()
@@ -71,7 +77,17 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
     if not isinstance(time_map, dict) or not time_map:
         return {}
     ids = list(time_map.keys())
-    ns_in = [float(v) for v in time_map.values()]
+    ns_in = []
+    for du, raw in time_map.items():
+        # 旧版 readroot 写 [ns] 单元素列表; apply_calibration 两种形状都接受, 这里保持一致
+        if isinstance(raw, (list, tuple)):
+            if len(raw) != 1:
+                raise ValueError(f"time[{du}] 有 {len(raw)} 个元素, 期望标量 ns 或单元素列表")
+            raw = raw[0]
+        try:
+            ns_in.append(float(raw))
+        except (TypeError, ValueError):
+            raise ValueError(f"time[{du}] 不是数值: {raw!r}") from None
 
     window_list = list(windows) if windows is not None else load_offset_windows(offset_csv)
     if not window_list:
@@ -86,15 +102,19 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
     out: Dict[str, int] = {}
     missing = 0
     for raw_id, value in zip(ids, ns_in):
+        key = str(raw_id)
+        if key in out:                        # 同一 DU 以 int 与 str 两种键出现: 不静默丢值
+            logger.warning(f"time 里同时出现 {raw_id!r} 与 {key!r}, 只保留先出现的一个")
+            continue
         try:
             offset = offsets.get(int(raw_id))
         except (TypeError, ValueError):
             offset = None
         if offset is None:
             missing += 1
-            out[str(raw_id)] = int(round(value))
+            out[key] = int(round(value))
             continue
-        out[str(raw_id)] = int(round(value + offset[0]))
+        out[key] = int(round(value + offset[0]))
 
     if distance_s > 0.0:
         logger.warning(f"事例时间不在任何标定窗口内, 取最近窗口(距 {distance_s:.0f} s)")
@@ -130,7 +150,11 @@ def calibrate_yaml_times(source, output: Optional[str] = None,
     ``source`` 是 YAML 路径或已加载 dict; ``output`` 给了就写文件(通常 ``<stem>_tc.yaml``)。
     返回 ``(data, output_path)``; 原文件其它字段原样保留。
     """
-    data = yaml.safe_load(open(source)) if isinstance(source, str) else dict(source)
+    if isinstance(source, (str, os.PathLike)):
+        with open(os.fspath(source)) as handle:
+            data = yaml.safe_load(handle)
+    else:
+        data = dict(source)
     if not isinstance(data, dict):
         raise ValueError("YAML 顶层不是事件字典")
     window_list = load_offset_windows(offset_csv)
@@ -138,7 +162,7 @@ def calibrate_yaml_times(source, output: Optional[str] = None,
         if isinstance(payload, dict):
             data[key] = calibrate_payload(payload, offset_csv, window_list)
     if output is not None:
-        with open(output, "w") as handle:
+        with open(os.fspath(output), "w") as handle:
             yaml.dump(data, handle)
         logger.info(f"时间标定结果写出: {output}")
         return data, output

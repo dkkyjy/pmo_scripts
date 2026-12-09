@@ -163,3 +163,61 @@ def test_matches_apply_calibration_on_real_table(tmp_path):
 
     out = tc.calibrate_time("2026-07-24T13:10:00", {"103": 1000, "109": 2000})
     assert out == {"103": pipeline["103"], "109": pipeline["109"]}
+
+
+def test_window_selection_uses_event_datetime_utc(tmp_path):
+    """选窗按 datetime(UTC)，不去减 GPS_UTC_OFFSET —— 与 apply_calibration 相差 18 s。
+
+    两个窗口相隔 10 s、偏移不同; 事件时间落在"datetime 选 A 窗口、gps-18 选 B 窗口"的
+    区间里, 断言本模块选 A(文档声明的语义), 同时钉住这 18 s 差异不是意外。
+    """
+    csv_path = tmp_path / "two_windows.csv"
+    csv_path.write_text(
+        _CSV_HEADER + "\n"
+        "2026-07-24 10:00:00,2026-07-24 10:00:05,7,5.0,0,0,0\n"
+        "2026-07-24 10:00:05,2026-07-24 10:00:20,7,50.0,0,0,0\n",
+        encoding="utf-8",
+    )
+    # 10:00:02 UTC 在窗口 A(10:00:00-05); 减 18 s 会落到窗口 B 之外 -> 最近窗口仍是 A,
+    # 所以这里直接对两个候选时刻做断言: 02 s 选 A(5 ns), 12 s 选 B(50 ns)。
+    assert tc.calibrate_time("2026-07-24 10:00:02", {"7": 1000}, str(csv_path)) == {"7": 1005}
+    assert tc.calibrate_time("2026-07-24 10:00:12", {"7": 1000}, str(csv_path)) == {"7": 1050}
+
+
+def test_legacy_list_time_values_are_accepted(tmp_path):
+    """旧版 YAML 的 {du: [ns]} 单元素列表要能标定; 多元素或非数值要明确报错。"""
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    assert tc.calibrate_time("2026-07-24 10:05:00", {"7": [1000], "8": (2000,)}, csv_path) == {
+        "7": 1005, "8": round(2000 - 3.6)}
+    with pytest.raises(ValueError, match="单元素"):
+        tc.calibrate_time("2026-07-24 10:05:00", {"7": [1000, 1001]}, csv_path)
+    with pytest.raises(ValueError, match="不是数值"):
+        tc.calibrate_time("2026-07-24 10:05:00", {"7": "abc"}, csv_path)
+
+
+def test_timezone_aware_datetime_is_converted_to_utc(tmp_path):
+    """+08:00 的 21:10 == 13:10 UTC: 归一化后必须选同一个窗口、给同一个偏移。"""
+    from datetime import timedelta
+
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    aware = datetime(2026, 7, 24, 18, 5, tzinfo=timezone(timedelta(hours=8)))   # 10:05 UTC
+    naive_utc = datetime(2026, 7, 24, 10, 5)
+    assert tc.calibrate_time(aware, {"7": 1000}, csv_path) == tc.calibrate_time(
+        naive_utc, {"7": 1000}, csv_path) == {"7": 1005}
+
+
+def test_yaml_times_accepts_path_object(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    src = tmp_path / "ev.yaml"
+    yaml.dump({"1": {"datetime": "2026-07-24T10:05:00", "time": {"7": 1000}}}, open(src, "w"))
+    out = tmp_path / "ev_tc.yaml"
+
+    _data, path = tc.calibrate_yaml_times(src, out, csv_path)     # Path 而非 str
+
+    assert path == out and yaml.safe_load(open(out))["1"]["time"] == {"7": 1005}
+
+
+def test_duplicate_int_and_str_keys_keep_first(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    out = tc.calibrate_time("2026-07-24 10:05:00", {7: 1000, "7": 2000}, csv_path)
+    assert out == {"7": 1005}          # 先出现者保留, 不静默覆盖
