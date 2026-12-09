@@ -456,11 +456,6 @@ def matching_yaml_path(
     return str(out_dir / (file_name + ".yaml"))
 
 
-def default_position_anchor() -> str:
-    """The precise layout table used to associate DU ids with RTK points."""
-    return str(Path(__file__).resolve().parent / "position" / "_gp65_rtksort_DU7_1029.txt")
-
-
 def position_yaml_path(source_yaml: str) -> str:
     """``<stem>.yaml`` -> ``<stem>_position.yaml``."""
     return source_yaml.replace(".yaml", "_position.yaml")
@@ -475,13 +470,11 @@ def make_position_command(
     reader: str = "trigger",
     csv_path: str | None = None,
     frame: str = "new_cs",
-    anchor: str | None = None,
 ) -> list[str]:
     """Construct the command that turns du_gps into du_xyz (``<stem>_position.yaml``).
 
     Only the YAML is written; ``main.py --det-pos-from-yaml`` derives the layout from
-    its ``du_xyz``. ``anchor`` is the precise table used to pick the RTK point per DU
-    (the board GPS alone is too coarse to tell neighbouring antennas apart).
+    its ``du_xyz`` (each DU is associated with the nearest RTK point via its ``du_gps``).
     """
     source = matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
     cmd = [
@@ -493,8 +486,6 @@ def make_position_command(
         "--output",
         source.replace(".yaml", "_position.yaml"),
     ]
-    if anchor:
-        cmd += ["--anchor", anchor]
     if csv_path:
         cmd += ["--csv", csv_path]
     return cmd
@@ -771,7 +762,6 @@ def process_date(task: TaskSpec) -> TaskResult:
     else:
         position_cmd = make_position_command(
             file_path, date, out_dir_base, with_signal, channel, reader,
-            anchor=det_pos or default_position_anchor(),
         )
         logger.info(f"{' '.join(position_cmd)}")
         if do_run:

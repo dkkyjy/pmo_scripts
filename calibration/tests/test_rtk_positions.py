@@ -198,18 +198,3 @@ def test_convention_new_cs_skips_the_du7_rotation(tmp_path):
 
     with pytest.raises(ValueError, match="convention"):
         rp.write_position_yaml(src, tmp_path / "x_bad.yaml", csv_path, convention="du8")
-
-
-def test_small_anchor_falls_back_to_identity(tmp_path):
-    """anchor 与 YAML 公共 DU <3 时无法判定轴向, 按 identity 处理并告警。"""
-    csv_path = _write_csv(tmp_path / "rtk.csv")
-    src = tmp_path / "x.yaml"
-    yaml.dump({"1": {"du_gps": {"1": [40.001, 94.0, 1205.0], "2": [40.002, 94.0, 1210.0]}}},
-              open(src, "w"))
-    anchor = tmp_path / "anchor.txt"
-    anchor.write_text("1 -11.0 10.0 12.0\n")             # 只有 1 个公共 DU
-
-    with_anchor = rp.du_xyz_from_rtk(src, csv_path=csv_path, anchor=str(anchor))
-    without = rp.du_xyz_from_rtk(src, csv_path=csv_path)      # 纯 GPS 选点
-    # 公共 DU 太少 -> anchor 被忽略, 结果与"没有 anchor"完全一致(不打乱坐标约定)
-    assert with_anchor == without

@@ -99,7 +99,7 @@ python loop.py --reader starshape \
    `readroot/read_trace.py`）；`--reader coreas` 用 `readroot/read_coreas.py`，
    `--reader starshape` 用 `readroot/read_starshape.py`；
 2. rtk 位置步骤：`calibration/rtk_positions.py` 用 read 阶段写出的 `du_gps` 找最近 RTK 点
-   （关联默认用 `position/_gp65_rtksort_DU7_1029.txt` 的精确坐标做锚），写出
+   （板载 GPS 精度 ~330 m，500 m 阵元间距下邻近天体会落到同一个 RTK 点），写出
    `_position.yaml`（逐天线 `du_xyz`，已转到主链约定 `(-y, x)`）；
 3. 时间标定步骤：`calibration/time_calibration.py` 用每个事例自带的 `datetime` 选标定窗口，
    把 `_position.yaml` 的 `time` 换成标定后的值，写出 **`_toffset.yaml`**；
