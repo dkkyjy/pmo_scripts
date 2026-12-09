@@ -74,7 +74,6 @@ class TaskSpec:
     max_radius: float = 0.0
     skip_footprint: bool = False
     skip_ringcut: bool = False
-    skip_offset: bool = False
     offset_csv: str | None = None
     skip_position: bool = False
     skip_time_calibration: bool = False
@@ -236,7 +235,6 @@ def make_tasks_for_file_paths(
             skip_time_calibration=args.skip_time_calibration,
             skip_footprint=args.skip_footprint,
             skip_ringcut=args.skip_ringcut,
-            skip_offset=args.skip_offset,
             offset_csv=args.offset_csv,
         )
         for file_path in file_path_list
@@ -511,7 +509,7 @@ def make_time_calibration_command(
     """Construct the command that time-calibrates ``<stem>_position.yaml``.
 
     Output is ``<stem>_toffset.yaml`` (same event payloads, ``time`` replaced); main.py
-    then runs on it with ``--skip-offset`` so the offsets are not applied twice.
+    consumes it as-is (main.py applies no calibration of its own).
     """
     position_yaml = position_yaml_path(
         matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
@@ -541,7 +539,6 @@ def make_main_command(
     min_detectors: int = 5,
     skip_footprint: bool = False,
     skip_ringcut: bool = False,
-    skip_offset: bool = False,
     offset_csv: str | None = None,
     det_pos_from_yaml: bool = False,
     matching_file: str | None = None,
@@ -575,10 +572,6 @@ def make_main_command(
         cmd.append("--skip-footprint")
     if skip_ringcut:
         cmd.append("--skip-ringcut")
-    if skip_offset:
-        cmd.append("--skip-offset")
-    if offset_csv:
-        cmd.extend(["--offset-csv", str(offset_csv)])
     cmd.extend(["--min-detectors", str(min_detectors)])
     return cmd
 
@@ -680,7 +673,6 @@ def process_date(task: TaskSpec) -> TaskResult:
     min_detectors = task.min_detectors
     skip_footprint = task.skip_footprint
     skip_ringcut = task.skip_ringcut
-    skip_offset = task.skip_offset
     offset_csv = task.offset_csv
 
     # Log/read command
@@ -809,8 +801,6 @@ def process_date(task: TaskSpec) -> TaskResult:
                 )
         if not do_run or os.path.exists(calibrated_yaml):
             main_input_yaml = calibrated_yaml
-            # main 不再处理时间偏移; 这里跳过的是 CSV 的位置偏移(RTK 坐标为准)
-            skip_offset = True
             logger.info(f"main.py will consume the time-calibrated YAML: {calibrated_yaml}")
 
     if only_read:
@@ -831,8 +821,6 @@ def process_date(task: TaskSpec) -> TaskResult:
             min_detectors=min_detectors,
             skip_footprint=skip_footprint,
             skip_ringcut=skip_ringcut,
-            skip_offset=skip_offset,
-            offset_csv=offset_csv,
         )
         logger.info(f"{' '.join(main_cmd)}")
 
@@ -948,6 +936,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="skip the rtk_positions step (du_gps -> du_xyz, <stem>_position.yaml)",
     )
     ap.add_argument(
+        "--offset-csv",
+        default=None,
+        help="Calibration CSV for the time-calibration step "
+             "(default: calibration/jul24_locked_xyz_additive_utc.csv).",
+    )
+    ap.add_argument(
         "--skip-time-calibration",
         action="store_true",
         help="skip the time_calibration step (_position.yaml -> _toffset.yaml); "
@@ -1045,16 +1039,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--skip-ringcut",
         action="store_true",
         help="pass --skip-ringcut through to main.py (customized d_max ring cut, enabled by default; coreas/starshape skip it by default)",
-    )
-    ap.add_argument(
-        "--skip-offset",
-        action="store_true",
-        help="pass --skip-offset through to main.py (time/position offset calibration, enabled by default)",
-    )
-    ap.add_argument(
-        "--offset-csv",
-        default=None,
-        help="pass --offset-csv through to main.py (offset calibration CSV path)",
     )
     return ap
 

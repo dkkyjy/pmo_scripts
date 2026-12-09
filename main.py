@@ -68,9 +68,8 @@ def _load_det_pos_by_event(matching_file):
       event has an embedded ``det_pos``, else ``None`` (callers fall back to the
       static ``det_pos_file`` layout).
     * ``is_simulation`` — whether the YAML came from a simulation reader. Those
-      events carry a ``truth`` block and a synthetic ``gps_time``, so offset
-      calibration must be skipped; CoREAS embeds no ``det_pos`` and can only be
-      told apart from trigger data by that block.
+      events carry a ``truth`` block and a synthetic ``gps_time``; CoREAS embeds
+      no ``det_pos`` and can only be told apart from trigger data by that block.
     """
     if not os.path.exists(matching_file):
         return None, False
@@ -183,20 +182,6 @@ def parse_args(argv):
         ),
     )
     parser.add_argument(
-        "--skip-offset",
-        dest="skip_offset",
-        default=False,
-        action="store_true",
-        help="Skip the detector position offset calibration from the calibration CSV "
-             "(enabled by default; time offsets are applied by loop.py's time-calibration step, not here).",
-    )
-    parser.add_argument(
-        "--offset-csv",
-        dest="offset_csv",
-        default=None,
-        help="Path to the offset calibration CSV (default: ./calibration/jul24_locked_xyz_additive_utc.csv).",
-    )
-    parser.add_argument(
         "--det-pos-from-yaml",
         dest="det_pos_from_yaml",
         default=False,
@@ -204,8 +189,8 @@ def parse_args(argv):
         help=(
             "Use the per-DU RTK coordinates embedded in the matching YAML "
             "(du_xyz, written by calibration/rtk_positions.py) as the detector "
-            "layout. A temporary ID x y z table is derived from it, so offset "
-            "calibration still applies. Ignored when --det-pos is given."
+            "layout. A temporary ID x y z table is derived from it and used as-is; "
+            "main.py applies no calibration. Ignored when --det-pos is given."
         ),
     )
     return parser.parse_args(argv[1:])
@@ -1130,28 +1115,25 @@ def main(
     skip_fingerprint=False,
     skip_footprint=False,
     skip_ringcut=False,
-    skip_offset=False,
-    offset_csv=None,
     det_pos_from_yaml=False,
 ):
     """
     Main workflow:
       1. Load detector coordinates (from det_pos_file or script default path)
-      2. Perform necessary rotation/offset on coordinates
+      2. Resolve the detector layout (static table or the YAML's per-DU du_xyz)
       3. Read and filter matching data (call optimized_read_matching_times)
       4. Use plane wave model and spherical wave model for fitting and plotting, save results
     """
     # Configure loguru to replace the root logging configuration
     logger.info(f"Start processing: {matching_file}")
 
-    # 数据形态判别：trigger 数据没有逐事例布局也没有 truth 块，gps_time 是真实时间码，
-    # 需施加时间/位置标定；仿真数据带 truth 块（starshape 另带逐事例 ``det_pos``），
-    # gps_time 为合成值，不做标定（--skip-offset 亦可跳过）。
+    # 数据形态判别：trigger 数据没有逐事例布局也没有 truth 块；仿真数据带 truth 块
+    # （starshape 另带逐事例 ``det_pos``）。main.py 不做任何标定：时间偏移由
+    # loop.py 的 time_calibration 步骤施加，坐标以 RTK 记录（YAML 的 du_xyz）为准。
     detector_positions_by_event, is_simulation = _load_det_pos_by_event(matching_file)
     is_trigger_layout = detector_positions_by_event is None and not is_simulation
 
-    # trigger 主链若要求用 YAML 里的 RTK 坐标(du_xyz), 先落成表再走下面的标定,
-    # 这样时间/位置偏移仍然作用在同一张表上。
+    # trigger 主链若要求用 YAML 里的 RTK 坐标(du_xyz), 落成坐标表供各阶段读取。
     if det_pos_from_yaml and det_pos_file is None and is_trigger_layout:
         det_pos_file = _det_pos_table_from_yaml(matching_file)
         if det_pos_file is None:
@@ -1163,27 +1145,15 @@ def main(
         det_pos_file = DEFAULT_DET_POS
 
     if is_trigger_layout:
-        if skip_offset:
-            logger.info("Position offset calibration skipped (--skip-offset)")
-        else:
-            # Step 0: 只修正探测器坐标（trigger 数据默认启用；--skip-offset 跳过）。
-            # 时间偏移不在这里处理: 生产链由 loop.py 的 time_calibration 步骤负责,
-            # 输入 YAML 的 time 已经是标定后的值。det-pos 换成 .toffset.txt 后其文件
-            # 签名变化, 既有缓存会自动失效。
-            from time_position_offset import apply_position_offsets, DEFAULT_OFFSET_CSV
-            det_pos_file, _offset_stats = apply_position_offsets(
-                det_pos_file, offset_csv or DEFAULT_OFFSET_CSV)
-            logger.info(f"Applied position offsets: det_pos_file={det_pos_file}")
+        logger.info("Trigger layout: no calibration applied (coordinates come from {})", det_pos_file)
     elif is_simulation and detector_positions_by_event is None:
         logger.info(
-            "Simulation YAML {} carries no per-event det_pos; using the static "
-            "layout and skipping offset calibration",
+            "Simulation YAML {} carries no per-event det_pos; using the static layout",
             matching_file,
         )
     else:
         logger.info(
-            "Loaded per-event detector coordinates from {} for {} events "
-            "(simulation layout: offset calibration not applied)",
+            "Loaded per-event detector coordinates from {} for {} events",
             matching_file,
             len(detector_positions_by_event),
         )
@@ -1380,8 +1350,6 @@ if __name__ == "__main__":
             skip_fingerprint=args.skip_fingerprint,
             skip_footprint=args.skip_footprint,
             skip_ringcut=args.skip_ringcut,
-            skip_offset=args.skip_offset,
-            offset_csv=args.offset_csv,
             det_pos_from_yaml=args.det_pos_from_yaml,
         )
     )
