@@ -164,9 +164,14 @@ def apply_calibration(matching_file, det_pos_file, offset_csv=DEFAULT_OFFSET_CSV
             if off is None:
                 new_map[du] = tval
                 continue
-            vals = tval if isinstance(tval, (list, tuple)) else [tval]
-            new_map[du] = [int(round(float(t) + off[0])) for t in vals]
-            n_time += len(vals)
+            # 保持输入形状: readroot 现在写标量 {du: t}; 旧数据可能是 [t] 列表。
+            # 一律写成列表会让下游 check_causality_strict 拿到 list, 减法直接 TypeError。
+            if isinstance(tval, (list, tuple)):
+                new_map[du] = [int(round(float(t) + off[0])) for t in tval]
+                n_time += len(tval)
+            else:
+                new_map[du] = int(round(float(tval) + off[0]))
+                n_time += 1
         item["time"] = new_map
 
     out_yaml = os.path.splitext(matching_file)[0] + ".toffset.yaml"
