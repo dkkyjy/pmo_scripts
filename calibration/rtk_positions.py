@@ -212,36 +212,9 @@ def position_yaml_path(yaml_path: str) -> str:
 
 
 #: 主链(main.py)默认表 ``position/_gp65_rtksort_DU7_1029.txt`` 的坐标约定:
-#: 由 RTK ``new_cs`` 绕原点旋转 (-y, x) 得到。实测 46 个重合点: 旋转后与默认表
-#: 中位 59.7 m / p90 88.3 m, 不旋转则是 2155 m —— 差 90°, 不是同一个阵列。
-POS_CONVENTIONS = {
-    "du7": lambda x, y: (-y, x),
-    "new_cs": lambda x, y: (x, y),
-}
-
-
-def write_position_table(source, output, csv_path: str = DEFAULT_RTK_CSV,
-                         frame: str = "new_cs", convention: str = "du7",
-                         anchor: Optional[str] = None) -> str:
-    """把最近邻得到的 XYZ 写成主链可用的坐标表: 每行 ``ID x y z``。
-
-    ``convention`` 默认 ``du7``(= main.py 默认表的约定, 见 :data:`POS_CONVENTIONS`),
-    这样可以直接当 ``--det-pos`` 用; ``new_cs`` 则输出 RTK 原始 frame。
-    """
-    if convention not in POS_CONVENTIONS:
-        raise ValueError(f"convention 必须是 {sorted(POS_CONVENTIONS)} 之一, 收到 {convention!r}")
-    rotate = POS_CONVENTIONS[convention]
-
-    xyz = du_xyz_from_rtk(source, csv_path=csv_path, frame=frame, anchor=anchor)
-    lines = []
-    for du_id in sorted(xyz):
-        x, y, z = xyz[du_id]
-        rx, ry = rotate(x, y)
-        lines.append(f"{du_id} {rx:.4f} {ry:.4f} {z:.4f}")
-    with open(output, "w") as handle:
-        handle.write("\n".join(lines) + "\n")
-    logger.info(f"坐标表写出: {output} ({len(lines)} 个 DU, convention={convention})")
-    return output
+#: RTK ``new_cs`` 绕原点旋转 (-y, x)。实测 46 个重合点: 旋转后中位 59.7 m,
+#: 不旋转 2155 m —— 差 90°, 不是同一个阵列。
+DU7_ROTATION = lambda x, y: (-y, x)
 
 
 def write_position_yaml(source, output: Optional[str] = None,
@@ -249,7 +222,8 @@ def write_position_yaml(source, output: Optional[str] = None,
                         anchor: Optional[str] = None) -> str:
     """把最近邻得到的 XYZ 写进 YAML, 每个事件加 ``du_xyz = {du_id: [x, y, z]}``。
 
-    ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致)。
+    ``du_xyz`` 只保留该事件 ``du_id`` 里出现过的天线(键集合与 ``time``/``du_gps`` 一致),
+    坐标已按 :data:`DU7_ROTATION` 转到主链约定 —— ``main.py --det-pos-from-yaml`` 直接用它。
     输出默认写到 ``<source>_position.yaml``; 原文件不动。
     """
     data = yaml.safe_load(open(source)) if isinstance(source, str) else dict(source)
@@ -261,6 +235,8 @@ def write_position_yaml(source, output: Optional[str] = None,
         output = position_yaml_path(source)
 
     xyz = du_xyz_from_rtk(data, csv_path=csv_path, frame=frame, anchor=anchor)
+    for du_id, (x, y, z) in list(xyz.items()):
+        xyz[du_id] = (*DU7_ROTATION(x, y), z)
     for payload in data.values():
         if not isinstance(payload, dict):
             continue
@@ -285,23 +261,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--frame", default="new_cs", choices=sorted(FRAME_COLUMNS))
     parser.add_argument("--output", default=None,
                         help="写成 YAML (通常给 <stem>_position.yaml); 不给则只打印表格")
-    parser.add_argument("--pos-table", default=None,
-                        help="另写一份主链用的坐标表 (ID x y z, 可当 --det-pos)")
     parser.add_argument("--anchor", default=None,
                         help="精确坐标表 (ID x y z), 用它的坐标而非 YAML 的 GPS 去选最近 RTK 点")
-    parser.add_argument("--pos-convention", default="du7", choices=sorted(POS_CONVENTIONS),
-                        help="坐标表约定: du7=与 position/_gp65_rtksort_DU7_1029.txt 同帧(默认)")
     args = parser.parse_args(argv)
-
-    if args.pos_table is not None:
-        try:
-            write_position_table(args.yaml, args.pos_table, args.csv, args.frame,
-                                 args.pos_convention, args.anchor)
-        except (ValueError, OSError) as exc:
-            logger.error(f"写坐标表 {args.pos_table} 失败: {exc}")
-            return 2
-        if args.output is None:
-            return 0
 
     if args.output is not None:
         try:

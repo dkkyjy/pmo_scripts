@@ -119,8 +119,9 @@ def parse_args(argv):
     parser.add_argument("--fig_name", help="Image figure name and output prefix")
     parser.add_argument(
         "--det-pos",
-        help="Detector position file (optional), if not specified, use the default path in the script",
-        default="position/_gp65_rtksort_DU7_1029.txt",
+        help="Detector position file (optional); defaults to "
+             f"{DEFAULT_DET_POS} unless --det-pos-from-yaml is given",
+        default=None,
     )
     parser.add_argument(
         "--with-signal",
@@ -193,6 +194,18 @@ def parse_args(argv):
         dest="offset_csv",
         default=None,
         help="Path to the offset calibration CSV (default: ./calibration/jul24_locked_xyz_additive_utc.csv).",
+    )
+    parser.add_argument(
+        "--det-pos-from-yaml",
+        dest="det_pos_from_yaml",
+        default=False,
+        action="store_true",
+        help=(
+            "Use the per-DU RTK coordinates embedded in the matching YAML "
+            "(du_xyz, written by calibration/rtk_positions.py) as the detector "
+            "layout. A temporary ID x y z table is derived from it, so offset "
+            "calibration still applies. Ignored when --det-pos is given."
+        ),
     )
     return parser.parse_args(argv[1:])
 
@@ -267,6 +280,53 @@ def _canonicalize_state_keys(state, canonical_keys, fields, stage_name):
         state[field] = {key: current.get(key, None) for key in ordered_keys}
 
     return state
+
+
+def _det_pos_table_from_yaml(matching_file) -> str | None:
+    """把 YAML 里的 per-DU ``du_xyz`` 落成 ``ID x y z`` 临时表, 供校准/拟合复用。
+
+    返回表路径; YAML 里没有 ``du_xyz`` 时返回 None。
+    """
+    # du_xyz 在 readroot 之后的 rtk_positions 步骤里, 落在同名的 _position.yaml;
+    # main.py 本身仍消费原 YAML(时间/du_id 在那边), 所以这里两个都试。
+    candidates = [matching_file,
+                  os.path.splitext(matching_file)[0] + "_position.yaml"]
+    rows = {}
+    for candidate in candidates:
+        if not os.path.exists(candidate):
+            continue
+        payload = _read_yaml_dict(candidate)
+        for item in payload.values():
+            if not isinstance(item, dict):
+                continue
+            for du, xyz in (item.get("du_xyz") or {}).items():
+                try:
+                    rows[int(du)] = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+                except (TypeError, ValueError, IndexError):
+                    continue
+        if rows:
+            logger.info(f"du_xyz 来自 {candidate}")
+            break
+    if not rows:
+        return None
+    # 路径由 matching_file 唯一确定, 且内容不变时不重写 —— 否则 mtime 每次都变,
+    # 会通过 det_pos 的文件签名把下游所有 stage 缓存全部作废。
+    table_path = os.path.splitext(matching_file)[0] + "_du_xyz.txt"
+    text = "".join(f"{du} {rows[du][0]:.4f} {rows[du][1]:.4f} {rows[du][2]:.4f}\n"
+                   for du in sorted(rows))
+    if os.path.exists(table_path):
+        try:
+            with open(table_path) as handle:
+                unchanged = handle.read() == text
+        except OSError:
+            unchanged = False
+        if unchanged:
+            logger.debug(f"Layout table unchanged, keeping mtime: {table_path}")
+            return table_path
+    with open(table_path, "w") as handle:
+        handle.write(text)
+    logger.info(f"Derived {len(rows)}-DU layout table from YAML du_xyz: {table_path}")
+    return table_path
 
 
 def _read_yaml_dict(file_path):
@@ -1056,6 +1116,9 @@ def run_swm_stage(
 # =========================
 # Main entry point (main)
 # =========================
+DEFAULT_DET_POS = "position/_gp65_rtksort_DU7_1029.txt"
+
+
 def main(
     matching_file,
     fig_name,
@@ -1068,6 +1131,7 @@ def main(
     skip_ringcut=False,
     skip_offset=False,
     offset_csv=None,
+    det_pos_from_yaml=False,
 ):
     """
     Main workflow:
@@ -1084,6 +1148,18 @@ def main(
     # gps_time 为合成值，不做标定（--skip-offset 亦可跳过）。
     detector_positions_by_event, is_simulation = _load_det_pos_by_event(matching_file)
     is_trigger_layout = detector_positions_by_event is None and not is_simulation
+
+    # trigger 主链若要求用 YAML 里的 RTK 坐标(du_xyz), 先落成表再走下面的标定,
+    # 这样时间/位置偏移仍然作用在同一张表上。
+    if det_pos_from_yaml and det_pos_file is None and is_trigger_layout:
+        det_pos_file = _det_pos_table_from_yaml(matching_file)
+        if det_pos_file is None:
+            logger.warning(
+                "{} has no du_xyz; falling back to the default --det-pos",
+                matching_file,
+            )
+    if det_pos_file is None:
+        det_pos_file = DEFAULT_DET_POS
 
     if is_trigger_layout:
         if skip_offset:
@@ -1305,5 +1381,6 @@ if __name__ == "__main__":
             skip_ringcut=args.skip_ringcut,
             skip_offset=args.skip_offset,
             offset_csv=args.offset_csv,
+            det_pos_from_yaml=args.det_pos_from_yaml,
         )
     )

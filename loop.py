@@ -459,9 +459,9 @@ def default_position_anchor() -> str:
     return str(Path(__file__).resolve().parent / "position" / "_gp65_rtksort_DU7_1029.txt")
 
 
-def position_table_path(source_yaml: str) -> str:
-    """``<stem>.yaml`` -> ``<stem>_position.txt`` (the ``--det-pos`` table)."""
-    return source_yaml.replace(".yaml", "_position.txt")
+def position_yaml_path(source_yaml: str) -> str:
+    """``<stem>.yaml`` -> ``<stem>_position.yaml``."""
+    return source_yaml.replace(".yaml", "_position.yaml")
 
 
 def make_position_command(
@@ -477,10 +477,9 @@ def make_position_command(
 ) -> list[str]:
     """Construct the command that turns du_gps into du_xyz (``<stem>_position.yaml``).
 
-    Also writes ``<stem>_position.txt`` (``ID x y z``, the ``du7`` convention) so the
-    main chain can consume RTK coordinates through ``--det-pos``. ``anchor`` is the
-    precise table used to pick the RTK point per DU (the board GPS alone is too
-    coarse to tell neighbouring antennas apart).
+    Only the YAML is written; ``main.py --det-pos-from-yaml`` derives the layout from
+    its ``du_xyz``. ``anchor`` is the precise table used to pick the RTK point per DU
+    (the board GPS alone is too coarse to tell neighbouring antennas apart).
     """
     source = matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
     cmd = [
@@ -491,10 +490,6 @@ def make_position_command(
         frame,
         "--output",
         source.replace(".yaml", "_position.yaml"),
-        "--pos-table",
-        position_table_path(source),
-        "--pos-convention",
-        "du7",
     ]
     if anchor:
         cmd += ["--anchor", anchor]
@@ -518,6 +513,7 @@ def make_main_command(
     skip_ringcut: bool = False,
     skip_offset: bool = False,
     offset_csv: str | None = None,
+    det_pos_from_yaml: bool = False,
 ) -> list[str]:
     """Construct the command for: python main.py Reco_Dir/yyyy/mm/dd/Trigger_xxx.yaml yyyy-mm-dd --out-dir-base"""
 
@@ -533,6 +529,8 @@ def make_main_command(
     ]
     if det_pos:
         cmd += ["--det-pos", det_pos]
+    if det_pos_from_yaml:
+        cmd.append("--det-pos-from-yaml")
     if with_signal:
         cmd.append("--with-signal")
     if skip_matching:
@@ -721,10 +719,11 @@ def process_date(task: TaskSpec) -> TaskResult:
                     return (file_path, 2)
 
     # ── readroot 之后: du_gps -> du_xyz, 写出 <stem>_position.yaml ──────────
-    # 主链的坐标来源: 显式 --det-pos 优先, 否则用本步生成的 RTK 坐标表
-    rtk_table = position_table_path(
+    # 主链的坐标来源: 显式 --det-pos 优先, 否则让 main.py 从 YAML 的 du_xyz 取 RTK 坐标
+    position_yaml = position_yaml_path(
         matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
     )
+    use_yaml_xyz = False
     det_pos_for_main = det_pos
     if task.skip_position:
         logger.info(f"Skipping rtk_positions for {file_path} (--skip-position)")
@@ -749,9 +748,9 @@ def process_date(task: TaskSpec) -> TaskResult:
                     "falling back to main.py's default --det-pos"
                 )
         # 预览(do_run=False)时也按"会生成"来打印, 保证 dry-run 与真实执行一致
-        if det_pos_for_main is None and (not do_run or os.path.exists(rtk_table)):
-            det_pos_for_main = rtk_table
-            logger.info(f"main.py will use RTK coordinates: {rtk_table}")
+        if det_pos_for_main is None and (not do_run or os.path.exists(position_yaml)):
+            use_yaml_xyz = True
+            logger.info(f"main.py will use RTK coordinates from {position_yaml}")
 
     if only_read:
         logger.info(f"Skipping main.py for {file_path} (only-read)")
@@ -766,6 +765,7 @@ def process_date(task: TaskSpec) -> TaskResult:
             skip_fingerprint,
             force_recompute,
             det_pos_for_main,
+            det_pos_from_yaml=use_yaml_xyz,
             min_detectors=min_detectors,
             skip_footprint=skip_footprint,
             skip_ringcut=skip_ringcut,
