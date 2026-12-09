@@ -150,6 +150,12 @@ def du_xyz_from_rtk(source, csv_path: str = DEFAULT_RTK_CSV,
     xyz = {}
     for du_id, (lat, lon, _alt) in gps.items():
         xyz[du_id] = nearest_rtk_point(lat, lon, table)["frames"][frame]
+    distinct = len({tuple(xyz[k]) for k in xyz})
+    if distinct < len(xyz):
+        logger.warning(
+            f"{len(xyz)} 个 DU 只对到 {distinct} 个不同 RTK 点 "
+            f"({len(xyz) - distinct} 个 DU 拿到的是邻居的坐标): 板载 GPS 精度不足以区分邻近阵元"
+        )
     logger.info(f"{len(xyz)} 个 DU 按最近邻对到 RTK ({frame})")
     return xyz
 
