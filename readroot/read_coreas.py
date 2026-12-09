@@ -38,8 +38,8 @@ Output schema (one YAML file per input ROOT file, keyed by ``event_number``)::
         efield_config: {...}       # runefieldsim config scalars
         signal: {du_id: int}       # det_id -> trace max (--with-signal only)
 
-The run tree's ``du_xyz`` is read only for ``--max-radius`` (horizontal radius);
-it is not written to the YAML. Unlike StarShape, the ``efield`` block is never emitted (``tefield.p2p`` is empty in the
+Each event carries ``du_xyz`` copied from the run tree's per-DU layout (the authority
+for this simulation; also used for ``--max-radius``). Unlike StarShape, the ``efield`` block is never emitted (``tefield.p2p`` is empty in the
 sample data) and ``signal`` is derived from the ``tadc.trace_ch`` waveforms, so
 it is only produced with ``--with-signal`` (the output file is then named
 ``<file>_<channel>.yaml``, mirroring the trigger/StarShape convention).
@@ -131,8 +131,8 @@ _TSHOWERSIM_FIELDS = {
 }
 
 # Run-level ``trun`` scalars copied onto every event (per the request to carry
-# more of the run metadata). Per-DU arrays (du_xyz/du_geoid/du_tilt/...) are not
-# copied here: the layout lives in the static ``--det-pos`` file.
+# more of the run metadata). Per-DU arrays (du_geoid/du_tilt/...) are not copied
+# here; only ``du_xyz`` is, per event, as the layout main.py reads.
 _TRUN_SCALAR_FIELDS = (
     "run_mode",
     "first_event",
@@ -425,6 +425,11 @@ def read_coreas_file(
             "truth": truth,
             "efield_config": efield_config,
         }
+        if det_pos_static:
+            # run tree 的 du_xyz 是该仿真的权威布局; main.py 只从这里取坐标
+            du_xyz = {du: det_pos_static[du] for du in list_du_id if du in det_pos_static}
+            if du_xyz:
+                payload["du_xyz"] = du_xyz
         if du_gps_run:
             # 只保留本事件出现过的天线, 与 ``time``/``signal`` 的键集合一致
             du_gps = {du: du_gps_run[du] for du in list_du_id if du in du_gps_run}

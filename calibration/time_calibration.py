@@ -9,9 +9,9 @@
 
 标定表是 ``calibration/jul24_locked_xyz_additive_utc.csv``(列:
 ``window_start_utc, window_end_utc, DU_ID, time_offset_add_ns, x_offset_m, y_offset_m,
-z_offset_m``)。窗口算法与 ``time_position_offset.apply_calibration`` 同一个
-(:func:`time_position_offset.select_window`), 但**时间基准差 18 s**: 这里按事例
-``datetime``(UTC) 选窗, 而 ``apply_calibration`` 用 ``gps_time - GPS_UTC_OFFSET``。
+z_offset_m``)。窗口算法就是 :func:`time_position_offset.select_window`, 但**时间基准不同**:
+这里按事例 ``datetime``(UTC) 选窗, 而 ADF 路径(`reconstruction_candidate`)用
+``gps_time - GPS_UTC_OFFSET``。
 实测 trigger 文件里 ``gps_time`` 就是 UTC epoch(与 ``datetime`` 逐秒相同), 所以两条路径
 在窗口边界 18 s 内可能选到不同窗口。CSV 列名是 ``window_start_utc``, 本模块按真 UTC 选窗;
 两者的统一需要另行确认 CSV 的时间基准。
@@ -79,7 +79,7 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
     ids = list(time_map.keys())
     ns_in = []
     for du, raw in time_map.items():
-        # 旧版 readroot 写 [ns] 单元素列表; apply_calibration 两种形状都接受, 这里保持一致
+        # 旧版 readroot 写 [ns] 单元素列表; 两种形状都接受, 与 ADF 侧的读取保持一致
         if isinstance(raw, (list, tuple)):
             if len(raw) != 1:
                 raise ValueError(f"time[{du}] 有 {len(raw)} 个元素, 期望标量 ns 或单元素列表")
