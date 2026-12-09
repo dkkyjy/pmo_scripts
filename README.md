@@ -10,8 +10,8 @@
 | reader | 输入（`--base-path`） | TTree / 布局 | 说明 |
 | --- | --- | --- | --- |
 | `trigger`（默认） | 目录 `base-path/<date>/Trigger*.root` | `teventadc` | 真实触发数据，含 `gps_time`、`trace_0..3`（F/X/Y/Z）；需给 `start`/`end` 日期范围 |
-| `coreas` | 目录，递归扫描 `**/adc_*.root` | `tadc` | CoREAS/Dunhuang 模拟，`trace_ch` 形状 `(n_du, 3, n_time)`（X/Y/Z），无 `gps_time`，逐事件内嵌 `det_pos` |
-| `starshape` | 目录（递归扫描 `*stshp*.root`）或单个 `*stshp*.root` 文件 | 三个 collection | StarShape（ZHAireS）模拟，无 `gps_time`/`du_id`/`du_nanoseconds`，逐事件内嵌 `det_pos` |
+| `coreas` | 目录，递归扫描 `**/adc_*.root` | `tadc` | CoREAS/Dunhuang 模拟，`trace_ch` 形状 `(n_du, 3, n_time)`（X/Y/Z），无 `gps_time`，逐事件内嵌 `du_xyz`（取自 run tree 的 `du_xyz`）|
+| `starshape` | 目录（递归扫描 `*stshp*.root`）或单个 `*stshp*.root` 文件 | 三个 collection | StarShape（ZHAireS）模拟，无 `gps_time`/`du_id`/`du_nanoseconds`，逐事件内嵌 `det_pos`（并复制成 `du_xyz`）|
 
 > `coreas` / `starshape` **仅由 `--base-path` 限定分析文件**，不需要日期参数
 > （即使传了也会被忽略），输出分别固定落在 `coreas/`、`starshape/` 子目录
@@ -20,7 +20,7 @@
 trigger 的 TTree 类型由 `readroot/common.py` 的 `find_event_tree_key` 自动识别；
 `coreas` / `starshape` 由各自的专用 reader（`readroot/read_coreas.py`、
 `readroot/read_starshape.py`）读取，均把逐事件探测器布局写入 matching YAML 的
-`det_pos` 字段。
+`du_xyz` 字段（StarShape 另存 `det_pos`）。`main.py` 只认 `du_xyz`。
 
 ## 目录结构
 
@@ -35,8 +35,8 @@ trigger 的 TTree 类型由 `readroot/common.py` 的 `find_event_tree_key` 自�
 │   ├── common.py               # TTree 识别、时间映射、YAML 读写等公共函数
 │   ├── read_header.py          # trigger：读取 du_id / gps_time / du_nanoseconds → <file>.yaml
 │   ├── read_trace.py           # trigger：读取波形并计算 [left:right] 内 ADC 峰值 → <file>_<ch>.yaml
-│   ├── read_coreas.py          # coreas：读取 tadc 并合并 companion 文件 → 逐事件 det_pos/truth YAML
-│   └── read_starshape.py       # starshape：读取 SimShower/SimEfield 等 collection → 逐事件 det_pos/truth YAML
+│   ├── read_coreas.py          # coreas：读取 tadc 并合并 companion 文件 → 逐事件 du_xyz/truth YAML
+│   └── read_starshape.py       # starshape：读取 SimShower/SimEfield 等 collection → 逐事件 du_xyz/truth YAML
 ├── find_event/
 │   ├── io.py                   # 读取 DU 坐标文件
 │   ├── matching_times_graph.py # 因果律匹配（causality matching，主用）
@@ -105,10 +105,10 @@ python loop.py --reader starshape \
    （板载 GPS ~330 m，500 m 间距下会复用邻居的记录并告警）；
 3. 时间标定步骤：`calibration/time_calibration.py` 用每个事例自带的 `datetime` 选标定窗口，
    把 `_position.yaml` 的 `time` 换成标定后的值，写出 **`_toffset.yaml`**；
-4. `main.py` 以 `_toffset.yaml` 为输入，带 `--det-pos-from-yaml`（从 YAML 的 `du_xyz` 派生
-   坐标表）。**`main.py` 不做任何标定**：时间偏移由第 3 步施加，坐标以 RTK 记录为准。
-   显式 `--det-pos` 优先；`--skip-position` / `--skip-time-calibration` 或对应步骤失败时
-   回落到 `main.py`（坐标用默认表，时间保持原值）；
+4. `main.py` 以 `_toffset.yaml` 为输入，坐标直接从该 YAML 的逐事例 `du_xyz` 派生
+   （无 `--det-pos` 参数）。**`main.py` 不做任何标定**：时间偏移由第 3 步施加，坐标以
+   RTK 记录为准。`--skip-position` / `--skip-time-calibration` 或 rtk 步骤失败时 YAML 里就
+   没有 `du_xyz`，`main.py` 会直接报错退出（返回码 2）而不是猜一张表；
 5. 把当日产生的 PNG 合并为同名 PDF（需 Pillow）。
 
 常用参数：
@@ -129,7 +129,6 @@ python loop.py --reader starshape \
 | `--with-signal` | 关 | 读取波形/幅值，并让 `main.py` 处理信号 |
 | `--left` / `--right` | `0` / `512` | `read_trace`（trigger）与 coreas reader 的采样窗口区间；starshape 无窗口概念，不透传 |
 | `--channel` | `XY` | 匹配文件通道后缀：`F`/`X`/`Y`/`Z`/`XY` |
-| `--det-pos` | 省略（`main.py` 内默认 `position/_gp65_rtksort_DU7_1029.txt`） | 探测器坐标文件；coreas/starshape 忽略此项（布局逐事件内嵌于 matching YAML），trigger 不传时用 `main.py` 默认 |
 | `--skip-matching` / `--no-skip-matching` | 见下 | 跳过因果律匹配阶段 |
 | `--skip-fingerprint` / `--no-skip-fingerprint` | 见下 | 跳过指纹过滤阶段 |
 | `--force-recompute` | 关 | 忽略已有 `_matched`/`_PWM`/`_SWM` 缓存并重算 |
@@ -147,10 +146,9 @@ python loop.py --reader starshape \
 > 说明：这两个阶段是面向真实触发数据设计的——因果律匹配用于剔除偶然符合，
 > 指纹过滤用于剔除固定重复源。CoREAS/StarShape 模拟数据无此类噪声，默认跳过可省去开销。
 
-`--det-pos` 默认不传：`loop.py` 不再按 `--reader` 推导坐标文件，省略时
-`main.py` 回退到自身默认 `position/_gp65_rtksort_DU7_1029.txt`。
-**coreas / starshape 的布局逐事件内嵌于 matching YAML，`main.py` 会优先使用逐事件坐标**，
-故静态 `--det-pos` 只对 trigger 布局有意义；显式传入 `--det-pos` 总是优先生效。
+坐标没有开关：`main.py` 一律用 matching YAML 的逐事例 `du_xyz`。trigger 由 `loop.py`
+的 rtk 位置步骤写入，coreas 由 reader 从 run tree 写入，starshape 由 reader 把逐事例
+`det_pos` 复制过来；YAML 缺 `du_xyz` 时 `main.py` 报错退出。
 
 ### 2. 单文件分步执行
 
@@ -183,9 +181,8 @@ python readroot/read_starshape.py /path/to/*_stshp_*Events.root \
 `main.py`（对匹配文件做方向重建）：
 
 ```bash
-python main.py ../Reco_Dir/2025/01/01/Trigger_xxx.yaml \
-    --fig_name Trigger_xxx \
-    --det-pos position/_gp65_rtksort_DU7_1029.txt
+python main.py ../Reco_Dir/2025/01/01/Trigger_xxx_toffset.yaml \
+    --fig_name Trigger_xxx
 ```
 
 `main.py` 参数：
@@ -194,7 +191,6 @@ python main.py ../Reco_Dir/2025/01/01/Trigger_xxx.yaml \
 | --- | --- | --- |
 | `matching_file` | 必填 | read 阶段产出的 YAML 文件 |
 | `--fig_name` | 输入文件名（去 `.yaml`） | 图表输出前缀 |
-| `--det-pos` | `position/_gp65_rtksort_DU7_1029.txt` | 探测器坐标文件（模拟布局时会被逐事件坐标取代） |
 | `--with-signal` | 关 | 启用信号幅值相关处理 |
 | `--force-recompute` | 关 | 忽略缓存重算 |
 | `--skip-matching` | 关 | 跳过匹配阶段，直接使用已有 `_matched.yaml` 缓存 |
@@ -218,15 +214,12 @@ python main.py ../Reco_Dir/2025/01/01/Trigger_xxx.yaml \
 | `--left` / `--right` | 透传（`read_trace` 采样窗口） | coreas 透传（其 ADC 树型有窗口概念）；**starshape 不透传**（无窗口概念） |
 | `--skip-matching` / `--skip-fingerprint` | 默认 **False**（真实数据需做匹配/指纹） | 默认 **True**（模拟事件全视为信号） |
 | `--skip-footprint` / `--skip-ringcut` | 默认 **False**（启用定制化 cut） | 默认 **True**（跳过；见下） |
-| `--det-pos` | 不传则用 `main.py` 默认阵列文件 | 不传（坐标逐事件内嵌于 matching YAML，`main.py` 优先用逐事件坐标） |
 | 时间/位置标定 | 默认启用 | 自动跳过（无真实 `gps_time`） |
 
-**关于 sim 默认跳过 footprint/ringcut**：`main.py` 的定制化 footprint/ringcut 只读取
-**静态** `--det-pos` 文件，不会使用 coreas/starshape 的逐事件坐标。sim 既不设
-`--det-pos`，若启用 cut 就会拿 `main.py` 默认阵列文件比较、把**所有**模拟事件丢弃
-（实测触发 `n_du < 4`）。因此 sim 默认跳过这两个 cut。注意
-`--skip-footprint`/`--skip-ringcut` 是 `store_true`，**当前无 CLI 开关为 sim 重新启用**
-cut；即便显式给 `--det-pos` 也不会重新启用。
+**关于 sim 默认跳过 footprint/ringcut**：`main.py` 的定制化 footprint/ringcut 使用由
+**首个事例的 `du_xyz`** 派生的静态表，对仿真布局没有意义。sim 若启用 cut 就会拿这张表比较、
+把**所有**模拟事件丢弃（实测触发 `n_du < 4`）。因此 sim 默认跳过这两个 cut。注意
+`--skip-footprint`/`--skip-ringcut` 是 `store_true`，**当前无 CLI 开关为 sim 重新启用** cut。
 
 ## 时间/位置标定
 
@@ -237,7 +230,7 @@ y_offset_m, z_offset_m`），对 trigger 数据施加标定：
 - **时间**：完全由 `loop.py` 的时间标定步骤施加（`calibration/time_calibration.py`，
   按事例 `datetime`（UTC）选窗并加 `time_offset_add_ns`，产出 `_toffset.yaml`）。
   `main.py` 不做标定，输入 YAML 的 `time` 一律当作已标定值。
-- **坐标**：不做 CSV 的位置偏移；触发数据以 YAML 的 RTK `du_xyz` 为准（`--det-pos-from-yaml`）。
+- **坐标**：不做 CSV 的位置偏移；一律以 YAML 的 `du_xyz` 为准（main.py 只认这一处）。
 
 标定只在 `loop.py` 里发生（时间标定步骤）；`main.py` 对 trigger 与仿真一视同仁，
 不做任何偏移。`--offset-csv` 可指定时间标定用的其它 CSV。
@@ -287,10 +280,10 @@ Trigger_xxx.yaml                    # read 阶段产出（含 time、du_id）
   `t_0` 为浮点 ns；文件名不含日期，逐事件内嵌 `det_pos`。
 
 > 约定：每个 DU 在一次事件内最多触发一次，因此事件内 `du_id` 唯一，
-> 时间映射为一一对应的标量 `{du: t}`。coreas/starshape 的 YAML 另含逐事件
-> `det_pos`（`{du_id: [x,y,z]}`），`main.py` 据此判别布局并跳过标定。
+> 时间映射为一一对应的标量 `{du: t}`。所有 YAML 都带逐事件 `du_xyz`（`{du_id: [x,y,z]}`），
+> 这是 `main.py` 唯一的坐标来源；starshape 另含 `det_pos`（同一套数），用于判别仿真布局。
 
-**探测器坐标文件**（`--det-pos` / `--det-pos` 未指定时的默认文件）
+**探测器坐标表**（`main.py` 从 YAML 的 `du_xyz` 派生；独立工具仍可用 `--det-pos` 传）
 每行一个探测器，`#` 开头为注释：
 
 ```
@@ -381,4 +374,4 @@ adf_angles_from_voc(x, y, z, t, voc, p, init_angles, obs_altitude,
 
 - 代码内各模块的 docstring 记录了三类 TTree / collection 的 schema 差异与算法细节。
 - 阈值、通道选择等会影响匹配/拟合结果，请结合具体数据调整 `--left`/`--right`、
-  `--channel`、`--det-pos`、`--min-detectors` 等参数。
+  `--channel`、`--min-detectors` 等参数。

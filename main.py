@@ -109,19 +109,14 @@ def parse_args(argv):
       optional:
         --fig_name: Image figure name and output prefix
         --with-signal: Whether to process signal amplitude related processes
-        --det-pos: Detector position file path (if not provided, use the default path in the script)
+
+    Detector positions are always taken from the input YAML's per-event ``du_xyz``.
     """
     parser = argparse.ArgumentParser(
         description="Find events and reconstruct directions"
     )
     parser.add_argument("matching_file", help="Path to matching file")
     parser.add_argument("--fig_name", help="Image figure name and output prefix")
-    parser.add_argument(
-        "--det-pos",
-        help="Detector position file (optional); defaults to "
-             f"{DEFAULT_DET_POS} unless --det-pos-from-yaml is given",
-        default=None,
-    )
     parser.add_argument(
         "--with-signal",
         dest="with_signal",
@@ -179,18 +174,6 @@ def parse_args(argv):
             "re-minimises the pairwise plane-wave residual from the PWM direction "
             "after reflecting it into zenith<=90, which removes the mirrored "
             "solutions and the residual zenith bias of the PWM optimiser)."
-        ),
-    )
-    parser.add_argument(
-        "--det-pos-from-yaml",
-        dest="det_pos_from_yaml",
-        default=False,
-        action="store_true",
-        help=(
-            "Use the per-DU RTK coordinates embedded in the matching YAML "
-            "(du_xyz, written by calibration/rtk_positions.py) as the detector "
-            "layout. A temporary ID x y z table is derived from it and used as-is; "
-            "main.py applies no calibration. Ignored when --det-pos is given."
         ),
     )
     return parser.parse_args(argv[1:])
@@ -1102,25 +1085,20 @@ def run_swm_stage(
 # =========================
 # Main entry point (main)
 # =========================
-DEFAULT_DET_POS = "position/_gp65_rtksort_DU7_1029.txt"
-
-
 def main(
     matching_file,
     fig_name,
     with_signal,
-    det_pos_file,
     force_recompute=False,
     skip_matching=False,
     skip_fingerprint=False,
     skip_footprint=False,
     skip_ringcut=False,
-    det_pos_from_yaml=False,
 ):
     """
     Main workflow:
-      1. Load detector coordinates (from det_pos_file or script default path)
-      2. Resolve the detector layout (static table or the YAML's per-DU du_xyz)
+      1. Derive the detector layout from the YAML's per-event ``du_xyz``
+      2. Fail loudly when the YAML carries no ``du_xyz``
       3. Read and filter matching data (call optimized_read_matching_times)
       4. Use plane wave model and spherical wave model for fitting and plotting, save results
     """
@@ -1133,16 +1111,16 @@ def main(
     detector_positions_by_event, is_simulation = _load_det_pos_by_event(matching_file)
     is_trigger_layout = detector_positions_by_event is None and not is_simulation
 
-    # trigger 主链若要求用 YAML 里的 RTK 坐标(du_xyz), 落成坐标表供各阶段读取。
-    if det_pos_from_yaml and det_pos_file is None and is_trigger_layout:
-        det_pos_file = _det_pos_table_from_yaml(matching_file)
-        if det_pos_file is None:
-            logger.warning(
-                "{} has no du_xyz; falling back to the default --det-pos",
-                matching_file,
-            )
-    if det_pos_file is None:
-        det_pos_file = DEFAULT_DET_POS
+    # 坐标只来自 YAML 的 du_xyz: 落成一张表供各阶段读取(逐事例布局仍用 by_event)。
+    det_pos_file = _det_pos_table_from_yaml(matching_file)
+    if det_pos_file is None and detector_positions_by_event is None:
+        logger.error(
+            "{} 里没有 du_xyz, 也没有逐事例 det_pos; 位置信息必须随 YAML 提供 "
+            "(trigger: 先跑 loop.py 的 rtk 位置步骤; CoREAS/StarShape: 用 read_coreas/"
+            "read_starshape 重新生成 YAML)",
+            matching_file,
+        )
+        return 2
 
     if is_trigger_layout:
         logger.info("Trigger layout: no calibration applied (coordinates come from {})", det_pos_file)
@@ -1158,7 +1136,7 @@ def main(
             len(detector_positions_by_event),
         )
 
-    if os.path.exists(det_pos_file):
+    if det_pos_file is not None and os.path.exists(det_pos_file):
         try:
             detector_positions = load_data_from_file(det_pos_file)
         except (FileNotFoundError, ValueError) as exc:
@@ -1192,9 +1170,9 @@ def main(
         if uncovered:
             first_key, absent = next(iter(uncovered.items()))
             logger.error(
-                "Simulation YAML {} has no per-event det_pos and the static table {} "
+                "Simulation YAML {} has no per-event det_pos and its du_xyz table {} "
                 "does not cover event {} (missing DU {}, {} events affected in total); "
-                "pass --det-pos with the layout that matches this simulation.",
+                "regenerate the YAML with the reader for this simulation.",
                 matching_file,
                 det_pos_file,
                 first_key,
@@ -1344,12 +1322,10 @@ if __name__ == "__main__":
             args.matching_file,
             args.fig_name,
             args.with_signal,
-            det_pos_file=args.det_pos,
             force_recompute=args.force_recompute,
             skip_matching=args.skip_matching,
             skip_fingerprint=args.skip_fingerprint,
             skip_footprint=args.skip_footprint,
             skip_ringcut=args.skip_ringcut,
-            det_pos_from_yaml=args.det_pos_from_yaml,
         )
     )

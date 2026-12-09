@@ -67,7 +67,6 @@ class TaskSpec:
     skip_matching: bool
     skip_fingerprint: bool
     force_recompute: bool
-    det_pos: str
     reader: str
     min_detectors: int
     max_events: int = 0
@@ -226,7 +225,6 @@ def make_tasks_for_file_paths(
             skip_matching=args.skip_matching,
             skip_fingerprint=args.skip_fingerprint,
             force_recompute=args.force_recompute,
-            det_pos=args.det_pos,
             reader=args.reader,
             min_detectors=args.min_detectors,
             max_events=args.max_events,
@@ -289,14 +287,6 @@ def _build_simulation_tasks(args: argparse.Namespace) -> list[TaskSpec]:
     if not out_date_dir.exists():
         out_date_dir.mkdir(parents=True, exist_ok=True)
         logger.info(f"Created output directory: {out_date_dir}")
-
-    # CoREAS YAML carries no per-event det_pos (its layout is the static table),
-    # so main.py must be told which file to use; an explicit --det-pos wins.
-    if not args.det_pos:
-        args.det_pos = str(
-            Path(__file__).resolve().parent / "position" / "du_coords_CoreasDC2.txt"
-        )
-        logger.info(f"coreas reader: using static det_pos {args.det_pos}")
 
     return make_tasks_for_file_paths(file_path_list, COREAS_OUT_DATE, args)
 
@@ -535,12 +525,10 @@ def make_main_command(
     skip_matching: bool = False,
     skip_fingerprint: bool = False,
     force_recompute: bool = False,
-    det_pos: str | None = None,
     min_detectors: int = 5,
     skip_footprint: bool = False,
     skip_ringcut: bool = False,
     offset_csv: str | None = None,
-    det_pos_from_yaml: bool = False,
     matching_file: str | None = None,
 ) -> list[str]:
     """Construct the command for: python main.py Reco_Dir/yyyy/mm/dd/Trigger_xxx.yaml yyyy-mm-dd --out-dir-base"""
@@ -556,10 +544,6 @@ def make_main_command(
         "--fig_name",
         str(file_name),
     ]
-    if det_pos:
-        cmd += ["--det-pos", det_pos]
-    if det_pos_from_yaml:
-        cmd.append("--det-pos-from-yaml")
     if with_signal:
         cmd.append("--with-signal")
     if skip_matching:
@@ -668,7 +652,6 @@ def process_date(task: TaskSpec) -> TaskResult:
     skip_matching = task.skip_matching
     skip_fingerprint = task.skip_fingerprint
     force_recompute = task.force_recompute
-    det_pos = task.det_pos
     reader = task.reader
     min_detectors = task.min_detectors
     skip_footprint = task.skip_footprint
@@ -743,12 +726,10 @@ def process_date(task: TaskSpec) -> TaskResult:
                     return (file_path, 2)
 
     # ── readroot 之后: du_gps -> du_xyz, 写出 <stem>_position.yaml ──────────
-    # 主链的坐标来源: 显式 --det-pos 优先, 否则让 main.py 从 YAML 的 du_xyz 取 RTK 坐标
+    # main.py 的唯一坐标来源是 YAML 的 du_xyz, 所以这一步失败就等于没有布局
     position_yaml = position_yaml_path(
         matching_yaml_path(file_path, date, out_dir_base, with_signal, channel, reader)
     )
-    use_yaml_xyz = False
-    det_pos_for_main = det_pos
     if task.skip_position:
         logger.info(f"Skipping rtk_positions for {file_path} (--skip-position)")
     else:
@@ -760,19 +741,17 @@ def process_date(task: TaskSpec) -> TaskResult:
             try:
                 p = subprocess.run(position_cmd, check=False)
                 if p.returncode != 0:
-                    # 坐标表是主链输入: 失败时回落到 main.py 自己的默认表
-                    logger.warning(
+                    logger.error(
                         f"rtk_positions failed for {file_path} with exit {p.returncode}; "
-                        "falling back to main.py's default --det-pos"
+                        "main.py will abort: the YAML then carries no du_xyz"
                     )
             except FileNotFoundError:
-                logger.warning(
+                logger.error(
                     f"Executable not found when running: {position_cmd[0]}; "
-                    "falling back to main.py's default --det-pos"
+                    "main.py will abort: the YAML then carries no du_xyz"
                 )
         # 预览(do_run=False)时也按"会生成"来打印, 保证 dry-run 与真实执行一致
-        if det_pos_for_main is None and (not do_run or os.path.exists(position_yaml)):
-            use_yaml_xyz = True
+        if not do_run or os.path.exists(position_yaml):
             logger.info(f"main.py will use RTK coordinates from {position_yaml}")
 
     # ── rtk 之后、main 之前: 时间标定 _position.yaml -> _toffset.yaml ──────
@@ -815,8 +794,6 @@ def process_date(task: TaskSpec) -> TaskResult:
             skip_matching,
             skip_fingerprint,
             force_recompute,
-            det_pos_for_main,
-            det_pos_from_yaml=use_yaml_xyz,
             matching_file=main_input_yaml,
             min_detectors=min_detectors,
             skip_footprint=skip_footprint,
@@ -889,19 +866,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "scans a directory for *stshp*.root or processes a single such ROOT "
             "file. coreas/starshape ignore the date arguments and select files "
             "from --base-path alone"
-        ),
-    )
-    ap.add_argument(
-        "--det-pos",
-        dest="det_pos",
-        default=None,
-        help=(
-            "detector position file passed through to main.py. When omitted, "
-            "main.py falls back to its own default "
-            "(position/_gp65_rtksort_DU7_1029.txt); for --reader coreas it "
-            "defaults to position/du_coords_CoreasDC2.txt (coreas YAML embeds no "
-            "det_pos); --reader starshape ignores it because its per-event "
-            "det_pos is embedded in the matching YAML"
         ),
     )
     ap.add_argument(
@@ -1062,19 +1026,13 @@ def parse_cli_args() -> argparse.Namespace:
     if args.skip_fingerprint is None:
         args.skip_fingerprint = simulation_reader
 
-    # StarShape embeds per-event ``det_pos`` in its matching YAML and ``main.py``
-    # prefers those coordinates; CoREAS embeds none, so ``_build_simulation_tasks``
-    # fills ``--det-pos`` with the static CoREAS layout. An explicit --det-pos
-    # always wins.
-    #
-    # However, the customized footprint/ring cuts in ``main.py`` only consult
-    # the *static* ``--det-pos`` file, never the per-event coordinates. With
-    # ``--det-pos`` unset those cuts would compare against main.py's default
-    # array layout and drop every simulation event. Default both cuts OFF for
-    # sims; trigger data keeps them enabled. Note ``--skip-footprint`` and
-    # ``--skip-ringcut`` are ``store_true`` only, so there is currently no CLI
-    # switch to re-enable the cuts for sims (an explicit --det-pos still does
-    # not re-enable them).
+    # Both sim readers now write ``du_xyz`` per event (StarShape copies its
+    # embedded ``det_pos``; CoREAS copies the run tree's layout), so main.py needs
+    # no ``--det-pos``. However the customized footprint/ring cuts compare against
+    # the *static* table derived from the first event, which is not meaningful for
+    # a simulation layout. Default both cuts OFF for sims; trigger data keeps them
+    # enabled. ``--skip-footprint``/``--skip-ringcut`` are ``store_true`` only, so
+    # there is no CLI switch to re-enable the cuts for sims.
     if simulation_reader:
         args.skip_footprint = True
         args.skip_ringcut = True

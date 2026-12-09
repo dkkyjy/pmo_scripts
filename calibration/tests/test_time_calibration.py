@@ -3,7 +3,7 @@
 ``calibrate_time(datetime, time_dict) -> time_dict`` 是标定层；
 ``calibrate_payload(payload) -> payload`` 是解包/装回层。用合成 CSV 钉住契约
 （窗口内/外/未知 DU/空映射/缺 datetime），并用仓库里的真实标定表与
-``time_position_offset.apply_calibration`` 互相校验。
+``time_position_offset.load_offset_windows`` / ``select_window`` 互相校验。
 """
 
 from __future__ import annotations
