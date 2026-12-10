@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from calibration import time_calibration as tc
+from time_position_offset import load_offset_windows
 
 _CSV_HEADER = ("window_start_utc,window_end_utc,DU_ID,time_offset_add_ns,"
                "x_offset_m,y_offset_m,z_offset_m")
@@ -29,6 +30,10 @@ def _write_csv(path):
     return str(path)
 
 
+def _windows(csv_path):
+    return load_offset_windows(csv_path)
+
+
 def _payload(datetime_str, time=None):
     return {"datetime": datetime_str, "time": time or {}}
 
@@ -38,40 +43,40 @@ def _payload(datetime_str, time=None):
 
 def test_calibrate_time_returns_time_dict(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    out = tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000, "8": 1000}, csv_path)
+    out = tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000, "8": 1000}, _windows(csv_path))
     assert out == {"7": 1005, "8": round(1000 - 3.6)}
 
 
 def test_calibrate_time_keeps_key_order_and_types(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    out = tc.calibrate_time("2026-07-24T10:05:00", {8: 2000, 7: 1000}, csv_path)
+    out = tc.calibrate_time("2026-07-24T10:05:00", {8: 2000, 7: 1000}, _windows(csv_path))
     assert list(out) == ["8", "7"]                     # 顺序保持
     assert all(isinstance(v, int) for v in out.values())
 
 
 def test_unknown_du_passes_through(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    out = tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000, "99": 2000}, csv_path)
+    out = tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000, "99": 2000}, _windows(csv_path))
     assert out == {"7": 1005, "99": 2000}
 
 
 def test_event_outside_all_windows_uses_nearest(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     # 09:00 UTC 距第一个窗口 1 h、距第二个 3 h -> 取第一个窗口 (7:+5.2)
-    out = tc.calibrate_time("2026-07-24 09:00:00", {"7": 1000}, csv_path)
+    out = tc.calibrate_time("2026-07-24 09:00:00", {"7": 1000}, _windows(csv_path))
     assert out == {"7": 1005}
 
 
 def test_empty_time_map_returns_empty(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    assert tc.calibrate_time("2026-07-24 10:05:00", {}, csv_path) == {}
-    assert tc.calibrate_time("2026-07-24 10:05:00", None, csv_path) == {}
+    assert tc.calibrate_time("2026-07-24 10:05:00", {}, _windows(csv_path)) == {}
+    assert tc.calibrate_time("2026-07-24 10:05:00", None, _windows(csv_path)) == {}
 
 
 def test_datetime_formats_agree(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     results = [
-        tc.calibrate_time(item, {"7": 1000}, csv_path)
+        tc.calibrate_time(item, {"7": 1000}, _windows(csv_path))
         for item in ("2026-07-24 10:05:00", "2026-07-24 10:05:00.000",
                      "2026-07-24T10:05:00", "2026-07-24T10:05:00.000",
                      datetime(2026, 7, 24, 10, 5))
@@ -82,7 +87,7 @@ def test_datetime_formats_agree(tmp_path):
 def test_bad_datetime_raises(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     with pytest.raises(ValueError, match="datetime"):
-        tc.calibrate_time("24/07/2026", {"7": 1000}, csv_path)
+        tc.calibrate_time("24/07/2026", {"7": 1000}, _windows(csv_path))
 
 
 # ── calibrate_payload: 解包 → calibrate_time → 装回 ──────────────────────────
@@ -94,7 +99,7 @@ def test_calibrate_payload_returns_new_payload(tmp_path):
                "du_id": ["7", "8"], "time": {"7": 1000, "8": 2000},
                "du_gps": {"7": [40.0, 94.0, 1200.0]}}
 
-    out = tc.calibrate_payload(payload, csv_path)
+    out = tc.calibrate_payload(payload, _windows(csv_path))
 
     assert out["time"] == {"7": 1005, "8": round(2000 - 3.6)}
     assert out["event_number"] == 42 and out["du_id"] == ["7", "8"]
@@ -109,22 +114,22 @@ def test_calibrate_payload_equals_calibrate_time_on_unpacked_fields(tmp_path):
     payload = {"datetime": "2026-07-24 10:05:00", "time": {"7": 1000, "8": 2000}}
 
     expected = dict(payload)
-    expected["time"] = tc.calibrate_time(payload["datetime"], payload["time"], csv_path)
+    expected["time"] = tc.calibrate_time(payload["datetime"], payload["time"], _windows(csv_path))
 
-    assert tc.calibrate_payload(payload, csv_path) == expected
+    assert tc.calibrate_payload(payload, _windows(csv_path)) == expected
 
 
 def test_calibrate_payload_without_time_is_copy(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     payload = {"datetime": "2026-07-24T10:05:00", "du_id": ["7"]}
-    out = tc.calibrate_payload(payload, csv_path)
+    out = tc.calibrate_payload(payload, _windows(csv_path))
     assert out == payload and out is not payload
 
 
 def test_calibrate_payload_without_datetime_raises(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     with pytest.raises(ValueError, match="datetime"):
-        tc.calibrate_payload({"time": {"7": 1000}}, csv_path)
+        tc.calibrate_payload({"time": {"7": 1000}}, _windows(csv_path))
 
 
 def test_calibrate_yaml_times_writes_file_and_keeps_fields(tmp_path):
@@ -155,8 +160,24 @@ def test_matches_the_offset_table_on_real_csv():
     dus = windows[index][2]
 
     raw = {"103": 1000, "109": 2000}
-    out = tc.calibrate_time("2026-07-24T13:10:00", raw)
+    out = tc.calibrate_time("2026-07-24T13:10:00", raw, windows)
     assert out == {du: round(raw[du] + dus[int(du)][0]) for du in raw}
+
+
+def test_empty_window_table_raises(tmp_path):
+    """标定表只有表头时不能静默产出未标定的 time: 抛错让 CLI 退出码非零。"""
+    csv_path = tmp_path / "empty.csv"
+    csv_path.write_text(_CSV_HEADER + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="时间窗"):
+        tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000}, _windows(str(csv_path)))
+    src = tmp_path / "ev.yaml"
+    src.write_text(
+        "'1':\n  datetime: '2026-07-24 10:05:00'\n  time: {'7': 1000}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="时间窗"):
+        tc.calibrate_yaml_times(str(src), None, str(csv_path))
 
 
 def test_window_selection_uses_event_datetime_utc(tmp_path):
@@ -174,19 +195,19 @@ def test_window_selection_uses_event_datetime_utc(tmp_path):
     )
     # 10:00:02 UTC 在窗口 A(10:00:00-05); 减 18 s 会落到窗口 B 之外 -> 最近窗口仍是 A,
     # 所以这里直接对两个候选时刻做断言: 02 s 选 A(5 ns), 12 s 选 B(50 ns)。
-    assert tc.calibrate_time("2026-07-24 10:00:02", {"7": 1000}, str(csv_path)) == {"7": 1005}
-    assert tc.calibrate_time("2026-07-24 10:00:12", {"7": 1000}, str(csv_path)) == {"7": 1050}
+    assert tc.calibrate_time("2026-07-24 10:00:02", {"7": 1000}, _windows(str(csv_path))) == {"7": 1005}
+    assert tc.calibrate_time("2026-07-24 10:00:12", {"7": 1000}, _windows(str(csv_path))) == {"7": 1050}
 
 
 def test_legacy_list_time_values_are_accepted(tmp_path):
     """旧版 YAML 的 {du: [ns]} 单元素列表要能标定; 多元素或非数值要明确报错。"""
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    assert tc.calibrate_time("2026-07-24 10:05:00", {"7": [1000], "8": (2000,)}, csv_path) == {
+    assert tc.calibrate_time("2026-07-24 10:05:00", {"7": [1000], "8": (2000,)}, _windows(csv_path)) == {
         "7": 1005, "8": round(2000 - 3.6)}
     with pytest.raises(ValueError, match="单元素"):
-        tc.calibrate_time("2026-07-24 10:05:00", {"7": [1000, 1001]}, csv_path)
+        tc.calibrate_time("2026-07-24 10:05:00", {"7": [1000, 1001]}, _windows(csv_path))
     with pytest.raises(ValueError, match="不是数值"):
-        tc.calibrate_time("2026-07-24 10:05:00", {"7": "abc"}, csv_path)
+        tc.calibrate_time("2026-07-24 10:05:00", {"7": "abc"}, _windows(csv_path))
 
 
 def test_timezone_aware_datetime_is_converted_to_utc(tmp_path):
@@ -196,8 +217,8 @@ def test_timezone_aware_datetime_is_converted_to_utc(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     aware = datetime(2026, 7, 24, 18, 5, tzinfo=timezone(timedelta(hours=8)))   # 10:05 UTC
     naive_utc = datetime(2026, 7, 24, 10, 5)
-    assert tc.calibrate_time(aware, {"7": 1000}, csv_path) == tc.calibrate_time(
-        naive_utc, {"7": 1000}, csv_path) == {"7": 1005}
+    assert tc.calibrate_time(aware, {"7": 1000}, _windows(csv_path)) == tc.calibrate_time(
+        naive_utc, {"7": 1000}, _windows(csv_path)) == {"7": 1005}
 
 
 def test_yaml_times_accepts_path_object(tmp_path):
@@ -213,5 +234,5 @@ def test_yaml_times_accepts_path_object(tmp_path):
 
 def test_duplicate_int_and_str_keys_keep_first(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    out = tc.calibrate_time("2026-07-24 10:05:00", {7: 1000, "7": 2000}, csv_path)
+    out = tc.calibrate_time("2026-07-24 10:05:00", {7: 1000, "7": 2000}, _windows(csv_path))
     assert out == {"7": 1005}          # 先出现者保留, 不静默覆盖

@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Iterable, Tuple
 
 from calibration.rtk_positions import position_yaml_path  # noqa: E402
+from calibration.time_calibration import time_calibrated_path  # noqa: E402
 from logger_config import logger
 
 try:
@@ -475,14 +476,6 @@ def make_position_command(
     return cmd
 
 
-def time_calibrated_path(source_yaml: str) -> str:
-    """``<stem>_position.yaml`` (或 ``<stem>.yaml``) -> ``<stem>_toffset.yaml``."""
-    for suffix in ("_position.yaml", ".yaml"):
-        if source_yaml.endswith(suffix):
-            return source_yaml[: -len(suffix)] + "_toffset.yaml"
-    return source_yaml + "_toffset.yaml"
-
-
 def make_time_calibration_command(
     file_path: str,
     date: str,
@@ -776,12 +769,12 @@ def process_date(task: TaskSpec) -> TaskResult:
                     if p.returncode != 0:
                         logger.warning(
                             f"time_calibration failed for {file_path} with exit {p.returncode}; "
-                            "falling back to main.py's own offset calibration"
+                            "the YAML then keeps its raw times (main.py applies no calibration)"
                         )
                 except FileNotFoundError:
                     logger.warning(
                         f"Executable not found when running: {time_cal_cmd[0]}; "
-                        "falling back to main.py's own offset calibration"
+                        "the YAML then keeps its raw times (main.py applies no calibration)"
                     )
             if not do_run or os.path.exists(calibrated_yaml):
                 main_input_yaml = calibrated_yaml
