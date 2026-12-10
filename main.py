@@ -1,13 +1,3 @@
-"""
-Main program entry module
-
-This module is responsible for:
-1. Parsing command line arguments
-2. Coordinating various submodules to execute the data processing workflow
-3. Generating final analysis results and visualization charts
-"""
-
-# Standard libraries
 import os
 import sys
 import json
@@ -16,25 +6,21 @@ import argparse
 import numpy as np
 from logger_config import logger
 
-# Local modules (find_event package)
 from find_event.io import load_data_from_file
 from find_event import plotting as fe_plot
-from find_event import estimation as fe_est
 from find_event import matching_times_graph as fe_mt
 from find_event import plane_wave_model_gradient as fe_pwm
 from find_event import pwf_refine as fe_pwf_refine
 from find_event import spherical_wave_model_nopenal as fe_swm
 from find_event import time_difference_fingerprint as fe_tdf
 
+_Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_Dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
-def _load_event_metadata_map(matching_file):
-    """Load source event metadata map keyed by top-level event key."""
-    if not os.path.exists(matching_file):
-        return {}
 
-    with open(matching_file, "r") as f:
-        data = yaml.load(f, Loader=yaml.FullLoader)
-
+def _load_event_metadata_map(source):
+    """Project per-event metadata from a matching YAML (path or parsed payload)."""
+    data = _read_yaml_dict(source)
     if not isinstance(data, dict):
         return {}
 
@@ -71,12 +57,7 @@ def _load_det_pos_by_event(matching_file):
       events carry a ``truth`` block and a synthetic ``gps_time``; CoREAS embeds
       no ``det_pos`` and can only be told apart from trigger data by that block.
     """
-    if not os.path.exists(matching_file):
-        return None, False
-
-    with open(matching_file, "r") as f:
-        data = yaml.load(f, Loader=yaml.FullLoader)
-
+    data = _read_yaml_dict(matching_file)
     if not isinstance(data, dict):
         return None, False
 
@@ -179,25 +160,6 @@ def parse_args(argv):
     return parser.parse_args(argv[1:])
 
 
-def _new_stage_state():
-    """Create an empty mutable state container shared across stages."""
-    return {
-        "times": {},
-        "signals": {},
-        "du_ids": {},
-        "run_numbers": {},
-        "event_numbers": {},
-        "files": {},
-        "index": {},
-        "datetimes": {},
-        "gps_times": {},
-        "azimuths": {},
-        "zeniths": {},
-        "directions": {},
-        "chi_squares": {},
-    }
-
-
 MATCHING_STATE_FIELDS = (
     "times",
     "signals",
@@ -210,24 +172,21 @@ MATCHING_STATE_FIELDS = (
     "gps_times",
 )
 
-PWM_STATE_FIELDS = MATCHING_STATE_FIELDS + (
-    "azimuths",
-    "zeniths",
-    "directions",
-    "chi_squares",
-)
+DIRECTION_STATE_FIELDS = ("azimuths", "zeniths", "directions", "chi_squares")
 
-SWM_STATE_FIELDS = PWM_STATE_FIELDS
+PWM_STATE_FIELDS = MATCHING_STATE_FIELDS + DIRECTION_STATE_FIELDS
+
+
+def _new_stage_state():
+    return {field: {} for field in PWM_STATE_FIELDS}
 
 
 def _reset_state_fields(state, fields):
-    """Reset selected state fields to empty dictionaries."""
     for field in fields:
         state[field] = {}
 
 
 def _canonicalize_state_keys(state, canonical_keys, fields, stage_name):
-    """Align selected state fields to one canonical key set."""
     ordered_keys = list(canonical_keys)
     key_set = set(ordered_keys)
 
@@ -251,21 +210,21 @@ def _canonicalize_state_keys(state, canonical_keys, fields, stage_name):
     return state
 
 
-def _det_pos_table_from_yaml(matching_file) -> str | None:
-    """把 YAML 里的 per-DU ``du_xyz`` 落成 ``ID x y z`` 临时表, 供校准/拟合复用。
+def _det_pos_table_from_yaml(matching_file, payload=None) -> str | None:
+    """落地 YAML 的 per-DU ``du_xyz`` 为 ``ID x y z`` 表, 返回路径(没有则 ``None``)。
 
-    返回表路径; YAML 里没有 ``du_xyz`` 时返回 None。
+    内容不变时不重写: mtime 是下游每个 stage 的缓存输入。
     """
-    # du_xyz 在 readroot 之后的 rtk_positions 步骤里, 落在同名的 _position.yaml;
-    # main.py 本身仍消费原 YAML(时间/du_id 在那边), 所以这里两个都试。
-    candidates = [matching_file,
-                  os.path.splitext(matching_file)[0] + "_position.yaml"]
+    candidates = [(matching_file, payload)] if payload is not None else []
+    candidates.append(
+        (os.path.splitext(matching_file)[0] + "_position.yaml", None)
+    )
     rows = {}
-    for candidate in candidates:
-        if not os.path.exists(candidate):
+    for candidate, candidate_payload in candidates:
+        if candidate_payload is None and not os.path.exists(candidate):
             continue
-        payload = _read_yaml_dict(candidate)
-        for item in payload.values():
+        data = candidate_payload if candidate_payload is not None else _read_yaml_dict(candidate)
+        for item in data.values():
             if not isinstance(item, dict):
                 continue
             for du, xyz in (item.get("du_xyz") or {}).items():
@@ -278,8 +237,6 @@ def _det_pos_table_from_yaml(matching_file) -> str | None:
             break
     if not rows:
         return None
-    # 路径由 matching_file 唯一确定, 且内容不变时不重写 —— 否则 mtime 每次都变,
-    # 会通过 det_pos 的文件签名把下游所有 stage 缓存全部作废。
     table_path = os.path.splitext(matching_file)[0] + "_du_xyz.txt"
     text = "".join(f"{du} {rows[du][0]:.4f} {rows[du][1]:.4f} {rows[du][2]:.4f}\n"
                    for du in sorted(rows))
@@ -298,16 +255,22 @@ def _det_pos_table_from_yaml(matching_file) -> str | None:
     return table_path
 
 
-def _read_yaml_dict(file_path):
-    """Load YAML mapping from disk, returning empty dict for null payloads."""
-    with open(file_path, "r") as file_obj:
-        return yaml.load(file_obj, Loader=yaml.FullLoader) or {}
+def _read_yaml_dict(source):
+    """Load a YAML mapping (path or already-parsed dict); null payloads become ``{}``."""
+    if isinstance(source, dict):
+        return source
+    with open(source, "r") as file_obj:
+        return yaml.load(file_obj, Loader=_Loader) or {}
 
 
 def _write_yaml_dict(file_path, payload):
-    """Write mapping payload to YAML file."""
     with open(file_path, "w") as file_obj:
-        yaml.dump(payload, file_obj)
+        yaml.dump(payload, file_obj, Dumper=_Dumper)
+
+
+def _stage_path(base_file, tag):
+    """``<stem>.yaml`` -> ``<stem><tag>.yaml`` (suffixes are the downstream API)."""
+    return f"{os.path.splitext(base_file)[0]}{tag}.yaml"
 
 
 def _meta_file_for(cache_file):
@@ -316,15 +279,14 @@ def _meta_file_for(cache_file):
 
 
 def _build_file_signature(file_path):
-    """Build a basic file signature used for cache validation."""
+    """Cache-validation signature: ``{path, exists, size, mtime_ns}`` (``None`` allowed)."""
+    if file_path is None:
+        return {"path": None, "exists": False}
     absolute_path = os.path.abspath(file_path)
-    exists = os.path.exists(absolute_path)
-    if not exists:
-        return {
-            "path": absolute_path,
-            "exists": False,
-        }
-    file_stat = os.stat(absolute_path)
+    try:
+        file_stat = os.stat(absolute_path)
+    except OSError:
+        return {"path": absolute_path, "exists": False}
     return {
         "path": absolute_path,
         "exists": True,
@@ -334,7 +296,6 @@ def _build_file_signature(file_path):
 
 
 def _build_stage_cache_meta(stage, inputs):
-    """Build cache metadata payload for one stage."""
     return {
         "schema_version": 1,
         "stage": stage,
@@ -343,7 +304,6 @@ def _build_stage_cache_meta(stage, inputs):
 
 
 def _read_cache_meta(meta_file):
-    """Read cache metadata from disk with resilient parsing."""
     if not os.path.exists(meta_file):
         return None
     try:
@@ -359,13 +319,11 @@ def _read_cache_meta(meta_file):
 
 
 def _write_cache_meta(meta_file, payload):
-    """Write cache metadata sidecar file."""
     with open(meta_file, "w") as file_obj:
         json.dump(payload, file_obj, indent=2, sort_keys=True)
 
 
 def _cache_meta_is_valid(meta_file, expected_meta):
-    """Check whether cache metadata matches the expected signature."""
     cached_meta = _read_cache_meta(meta_file)
     if cached_meta is None:
         return False, "missing-or-unreadable"
@@ -375,30 +333,12 @@ def _cache_meta_is_valid(meta_file, expected_meta):
 
 
 def _required_fields_for_stage(stage, with_signal):
-    """Return required cache fields for one stage payload row."""
-    base_fields = {
-        "run_number",
-        "event_number",
-        "datetime",
-        "gps_time",
-        "du_id",
-        "file",
-        "index",
-        "time",
-    }
-    if stage == "matching":
-        required = set(base_fields)
-    elif stage in ("fingerprint",):
+    base_fields = {"run_number", "event_number", "datetime", "gps_time",
+                   "du_id", "file", "index", "time"}
+    if stage in ("matching", "fingerprint"):
         required = set(base_fields)
     elif stage in ("pwm", "swm"):
-        required = base_fields | {
-            "chi_square",
-            "zenith",
-            "azimuth",
-            "x",
-            "y",
-            "z",
-        }
+        required = base_fields | {"chi_square", "zenith", "azimuth", "x", "y", "z"}
     else:
         raise ValueError(f"Unsupported stage for cache validation: {stage}")
 
@@ -408,12 +348,6 @@ def _required_fields_for_stage(stage, with_signal):
 
 
 def _det_pos_payload(event_key, du_ids, positions_by_event):
-    """Per-event ``det_pos`` for a stage cache row, or ``None`` when it is absent.
-
-    Only a layout embedded in the matching YAML (StarShape) is carried forward;
-    the static ``--det-pos`` file is *not* copied into stage caches, so a trigger
-    or CoREAS run stays as cheap as before and keeps reading the shared table.
-    """
     if not positions_by_event:
         return None
     coords = positions_by_event.get(event_key)
@@ -429,7 +363,6 @@ def _det_pos_payload(event_key, du_ids, positions_by_event):
 
 
 def _validate_stage_cache_payload(stage, payload, with_signal):
-    """Validate stage cache payload shape and required fields."""
     if not isinstance(payload, dict):
         return False, "top-level payload is not a dict"
 
@@ -444,107 +377,83 @@ def _validate_stage_cache_payload(stage, payload, with_signal):
     return True, "ok"
 
 
-def _plot_pwm_if_needed(state, fig_prefix):
-    """Plot PWM outputs while isolating plotting failures from cache generation."""
+#: state field -> YAML row key (``directions`` is the only non-1:1 field).
+_ROW_MAP = {
+    "times": "time",
+    "signals": "signal",
+    "du_ids": "du_id",
+    "run_numbers": "run_number",
+    "event_numbers": "event_number",
+    "files": "file",
+    "index": "index",
+    "datetimes": "datetime",
+    "gps_times": "gps_time",
+    "azimuths": "azimuth",
+    "zeniths": "zenith",
+    "chi_squares": "chi_square",
+}
+
+
+def _ingest_rows(state, rows, fields, with_signal, stage_name, canonical=None,
+                 strict_time=False):
+    """Populate ``state`` from cache/source rows, then align every field to one key set."""
+    _reset_state_fields(state, fields)
+    for key, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        for field in fields:
+            if field == "signals":
+                state[field][key] = row.get("signal") if with_signal else None
+            elif field == "directions":
+                state[field][key] = np.array([row.get("x"), row.get("y"), row.get("z")])
+            elif field == "times" and strict_time:
+                state[field][key] = row["time"]
+            else:
+                state[field][key] = row.get(_ROW_MAP[field])
+    _canonicalize_state_keys(
+        state, canonical if canonical is not None else state["times"].keys(),
+        fields, stage_name,
+    )
+    return state
+
+
+def _plot_fit_if_needed(state, fig_prefix, label, plot_positions, plot_parameters):
+    """Plot one fit family; plotting failures must not block cache generation."""
     if len(state["times"]) < 2:
-        logger.warning("No events after filtering, skipping PWM plotting.")
+        logger.warning(f"No events after filtering, skipping {label} plotting.")
         return
     try:
-        fe_plot.plot_reconstructed_positions_PWM(
+        plot_positions(
             state["datetimes"],
             state["directions"],
             state["chi_squares"],
-            fig_prefix + "_PWM",
+            f"{fig_prefix}_{label}",
         )
-        fe_plot.plot_fitting_parameters_PWM(
+        plot_parameters(
             state["datetimes"],
             state["directions"],
             state["chi_squares"],
-            "PWM",
-            fig_prefix + "_PWM",
-        )
-    except Exception as exc:
-        logger.warning(f"PWM plotting failed after cache generation: {exc}")
-
-
-def _plot_swm_if_needed(state, fig_prefix):
-    """Plot SWM outputs while isolating plotting failures from cache generation."""
-    if len(state["times"]) < 2:
-        logger.warning("No events after filtering, skipping SWM plotting.")
-        return
-    try:
-        fe_plot.plot_reconstructed_positions_SWM(
-            state["datetimes"],
-            state["directions"],
-            state["chi_squares"],
-            fig_prefix + "_SWM",
-        )
-        fe_plot.plot_fitting_parameters_SWM(
-            state["datetimes"],
-            state["directions"],
-            state["chi_squares"],
-            "SWM",
-            fig_prefix + "_SWM",
+            label,
+            f"{fig_prefix}_{label}",
         )
     except Exception as exc:
-        logger.warning(f"SWM plotting failed after cache generation: {exc}")
+        logger.warning(f"{label} plotting failed: {exc}")
 
 
-def skip_matching_stage(metadata, with_signal, state):
-    """Skip the matching stage, assuming precomputed _matched cache files exist."""
-    _reset_state_fields(state, MATCHING_STATE_FIELDS)
-
-    for key, data in metadata.items():
-        if not isinstance(data, dict):
-            continue
-        state["times"][key] = data["time"]
-        state["signals"][key] = data.get("signal", None) if with_signal else None
-        state["du_ids"][key] = data.get("du_id", None)
-        state["event_numbers"][key] = data.get("event_number", None)
-        state["index"][key] = data.get("index", None)
-        state["run_numbers"][key] = data.get("run_number", None)
-        state["datetimes"][key] = data.get("datetime", None)
-        state["gps_times"][key] = data.get("gps_time", None)
-        state["files"][key] = data.get("file", None)
-
-    _canonicalize_state_keys(
-        state,
-        state["times"].keys(),
-        MATCHING_STATE_FIELDS,
-        "skip-matching",
+def load_matching_source_metadata(source, with_signal, state):
+    """Fill the matching-state fields from a reader/metadata YAML (the matcher's input)."""
+    metadata = _load_event_metadata_map(source)
+    return _ingest_rows(
+        state, metadata, MATCHING_STATE_FIELDS, with_signal, "load-matching",
+        strict_time=True,
     )
 
-    return state, False
 
-
-def skip_fingerprint_stage(matching_file, with_signal, state):
-    """Skip fingerprint stage by loading _matched.yaml or original matching YAML."""
-    matched_file = matching_file.replace(".yaml", "_matched.yaml")
-    source_file = matched_file if os.path.exists(matched_file) else matching_file
-    metadata = _load_event_metadata_map(source_file)
-
-    _reset_state_fields(state, MATCHING_STATE_FIELDS)
-    for key, data in metadata.items():
-        if not isinstance(data, dict):
-            continue
-        state["times"][key] = data.get("time", None)
-        state["signals"][key] = data.get("signal", None) if with_signal else None
-        state["du_ids"][key] = data.get("du_id", None)
-        state["event_numbers"][key] = data.get("event_number", None)
-        state["index"][key] = data.get("index", None)
-        state["run_numbers"][key] = data.get("run_number", None)
-        state["datetimes"][key] = data.get("datetime", None)
-        state["gps_times"][key] = data.get("gps_time", None)
-        state["files"][key] = data.get("file", None)
-
-    _canonicalize_state_keys(
-        state,
-        state["times"].keys(),
-        MATCHING_STATE_FIELDS,
-        "skip-fingerprint",
-    )
-
-    return state, False
+def load_fingerprint_source_metadata(matching_file, with_signal, state):
+    """Fill the matching-state fields from ``_matched.yaml`` (or the input YAML)."""
+    matched_file = _stage_path(matching_file, "_matched")
+    source = matched_file if os.path.exists(matched_file) else matching_file
+    return load_matching_source_metadata(source, with_signal, state)
 
 
 def run_matching_stage(
@@ -556,8 +465,8 @@ def run_matching_stage(
     state,
     min_detectors=5,
 ):
-    """Ensure matching-stage data is available in memory and cache."""
-    matched_file = matching_file.replace(".yaml", "_matched.yaml")
+    """Run (or reuse) the causality-matching stage; returns ``(state, computed)``."""
+    matched_file = _stage_path(matching_file, "_matched")
     matched_meta_file = _meta_file_for(matched_file)
     matching_computed = False
     expected_meta = _build_stage_cache_meta(
@@ -566,6 +475,7 @@ def run_matching_stage(
             "matching_file": _build_file_signature(matching_file),
             "det_pos_file": _build_file_signature(det_pos_file),
             "with_signal": bool(with_signal),
+            "min_detectors": int(min_detectors),
         },
     )
 
@@ -573,9 +483,7 @@ def run_matching_stage(
     if use_cache:
         is_valid, reason = _cache_meta_is_valid(matched_meta_file, expected_meta)
         if not is_valid:
-            logger.info(
-                f"Ignoring matched cache due to {reason}: {matched_file}"
-            )
+            logger.info(f"Ignoring matched cache due to {reason}: {matched_file}")
             use_cache = False
 
     if use_cache:
@@ -590,23 +498,9 @@ def run_matching_stage(
             reason = f"unreadable-cache: {exc}"
 
         if is_payload_valid:
-            _reset_state_fields(state, MATCHING_STATE_FIELDS)
-            for key, result in results.items():
-                state["times"][key] = result["time"]
-                state["signals"][key] = result.get("signal", None) if with_signal else None
-                state["du_ids"][key] = result.get("du_id", None)
-                state["event_numbers"][key] = result.get("event_number", None)
-                state["index"][key] = result.get("index", None)
-                state["run_numbers"][key] = result.get("run_number", None)
-                state["datetimes"][key] = result.get("datetime", None)
-                state["gps_times"][key] = result.get("gps_time", None)
-                state["files"][key] = result.get("file", None)
-
-            _canonicalize_state_keys(
-                state,
-                results.keys(),
-                MATCHING_STATE_FIELDS,
-                "run-matching-cache",
+            _ingest_rows(
+                state, results, MATCHING_STATE_FIELDS, with_signal,
+                "run-matching-cache", strict_time=True,
             )
             matching_computed = True
         else:
@@ -619,14 +513,16 @@ def run_matching_stage(
         if force_recompute and os.path.exists(matched_file):
             logger.info(f"Force recompute enabled, ignoring cache: {matched_file}")
 
-        logger.info('Running matching stage with matching_file={}, det_pos_file={}, with_signal={}', matching_file, det_pos_file, with_signal)
-        
+        logger.info(
+            'Running matching stage with matching_file={}, det_pos_file={}, with_signal={}',
+            matching_file, det_pos_file, with_signal,
+        )
+
         times, signals, du_ids = fe_mt.optimized_read_matching_times_graph(
             state["times"],
             state["signals"],
             det_pos_file,
             min_detectors=min_detectors,
-            speed_of_light_tolerance=1.05,
             force_recompute=force_recompute,
         )
 
@@ -656,26 +552,12 @@ def run_matching_stage(
 
         _write_yaml_dict(matched_file, results)
         _write_cache_meta(matched_meta_file, expected_meta)
-        matching_computed = True
 
-        state["times"] = {}
-        for key, result in results.items():
-            state["times"][key] = result["time"]
-            state["du_ids"][key] = result.get("du_id", None)
-            state["signals"][key] = result.get("signal", None) if with_signal else None
-            state["event_numbers"][key] = result.get("event_number", None)
-            state["index"][key] = result.get("index", None)
-            state["run_numbers"][key] = result.get("run_number", None)
-            state["datetimes"][key] = result.get("datetime", None)
-            state["gps_times"][key] = result.get("gps_time", None)
-            state["files"][key] = result.get("file", None)
-
-        _canonicalize_state_keys(
-            state,
-            results.keys(),
-            MATCHING_STATE_FIELDS,
-            "run-matching-recompute",
+        _ingest_rows(
+            state, results, MATCHING_STATE_FIELDS, with_signal,
+            "run-matching-recompute", strict_time=True,
         )
+        matching_computed = True
 
     logger.info(f"Number of events after reading and filtering: {len(results)}")
     logger.info(f"{matched_file} has been written with matched results.")
@@ -684,96 +566,44 @@ def run_matching_stage(
 
 def run_fingerprint_stage(
     matching_file,
-    metadata,
-    det_pos_file,
     with_signal,
     force_recompute,
     state,
-    matching_computed,
 ):
-    """Ensure fingerprint-stage data is available in memory and cache."""
-    fingerprint_file = matching_file.replace(".yaml", "_fingerprint.yaml")
+    """Run the fingerprint filter on the matching payload; returns ``(state, computed)``.
+
+    The stage always recomputes: nothing downstream gates on a fingerprint cache hit,
+    so the cache is write-only (it documents the filter output for external readers).
+    """
+    fingerprint_file = _stage_path(matching_file, "_fingerprint")
     fingerprint_meta_file = _meta_file_for(fingerprint_file)
     expected_meta = _build_stage_cache_meta(
         "fingerprint",
         {
             "matching_file": _build_file_signature(matching_file),
-            "det_pos_file": _build_file_signature(det_pos_file),
             "with_signal": bool(with_signal),
         },
     )
 
-    use_cache = (
-        os.path.exists(fingerprint_file)
-        and not force_recompute
-        and not matching_computed
-    )
-    if use_cache:
-        is_valid, reason = _cache_meta_is_valid(fingerprint_meta_file, expected_meta)
-        if not is_valid:
-            logger.info("Ignoring fingerprint cache due to {}: {}", reason, fingerprint_file)
-            use_cache = False
+    if force_recompute and os.path.exists(fingerprint_file):
+        logger.info(f"Force recompute enabled, ignoring cache: {fingerprint_file}")
 
-    if use_cache:
-        logger.info("Found cached fingerprint file: {}, loading directly.", fingerprint_file)
-        try:
-            results = _read_yaml_dict(fingerprint_file)
-            is_payload_valid, reason = _validate_stage_cache_payload(
-                "fingerprint", results, with_signal
-            )
-        except Exception as exc:
-            is_payload_valid = False
-            reason = f"unreadable-cache: {exc}"
+    source_payload = _read_yaml_dict(matching_file)
+    if not isinstance(source_payload, dict):
+        raise ValueError("Top-level matching payload must be a mapping")
 
-        if not is_payload_valid:
-            logger.warning(
-                "Invalid fingerprint cache payload in {}: {}; falling back to recompute.",
-                fingerprint_file,
-                reason,
-            )
-            use_cache = False
+    results = fe_tdf.filter_fixed_sources_from_payload(source_payload)
 
-    if not use_cache:
-        if force_recompute and os.path.exists(fingerprint_file):
-            logger.info("Force recompute enabled, ignoring cache: {}", fingerprint_file)
+    _write_yaml_dict(fingerprint_file, results)
+    _write_cache_meta(fingerprint_meta_file, expected_meta)
 
-        source_payload = _read_yaml_dict(matching_file)
-        if not isinstance(source_payload, dict):
-            raise ValueError("Top-level matching payload must be a mapping")
-
-        results = fe_tdf.filter_fixed_sources_from_payload(
-            source_payload,
-        )
-
-        _write_yaml_dict(fingerprint_file, results)
-        _write_cache_meta(fingerprint_meta_file, expected_meta)
-        fingerprint_computed = True
-
-    _reset_state_fields(state, MATCHING_STATE_FIELDS)
-    for key, result in results.items():
-        if not isinstance(result, dict):
-            continue
-        state["times"][key] = result.get("time", None)
-        state["signals"][key] = result.get("signal", None) if with_signal else None
-        state["du_ids"][key] = result.get("du_id", None)
-        state["event_numbers"][key] = result.get("event_number", None)
-        state["index"][key] = result.get("index", None)
-        state["run_numbers"][key] = result.get("run_number", None)
-        state["datetimes"][key] = result.get("datetime", None)
-        state["gps_times"][key] = result.get("gps_time", None)
-        state["files"][key] = result.get("file", None)
-
-    _canonicalize_state_keys(
-        state,
-        state["times"].keys(),
-        MATCHING_STATE_FIELDS,
-        "run-fingerprint",
+    _ingest_rows(
+        state, results, MATCHING_STATE_FIELDS, with_signal, "run-fingerprint",
     )
 
-    fingerprint_computed = True
-    logger.info("Number of events after fingerprint filtering: {}", len(state["times"]))
-    logger.info("{} has been written with fingerprint results.", fingerprint_file)
-    return state, fingerprint_computed
+    logger.info(f"Number of events after fingerprint filtering: {len(state['times'])}")
+    logger.info(f"{fingerprint_file} has been written with fingerprint results.")
+    return state, True
 
 
 def run_pwm_stage(
@@ -784,14 +614,16 @@ def run_pwm_stage(
     force_recompute,
     state,
     fig_prefix,
-    fingerprint_computed,
     detector_positions_by_event=None,
     skip_pwf_refine=False,
 ):
-    """Ensure PWM-stage data is available in memory and cache."""
-    pwm_fitted_file = matching_file.replace(".yaml", "_PWM.yaml")
+    """Run the plane-wave fit (and PWF refine); returns ``(state, computed)``.
+
+    The stage always recomputes: the fingerprint stage always reports "computed", so
+    a PWM cache hit is never taken; the cache is write-only.
+    """
+    pwm_fitted_file = _stage_path(matching_file, "_PWM")
     pwm_meta_file = _meta_file_for(pwm_fitted_file)
-    pwm_computed = False
     expected_meta = _build_stage_cache_meta(
         "pwm",
         {
@@ -802,146 +634,80 @@ def run_pwm_stage(
         },
     )
 
-    use_cache = os.path.exists(pwm_fitted_file) and not force_recompute and not fingerprint_computed
-    if use_cache:
-        is_valid, reason = _cache_meta_is_valid(pwm_meta_file, expected_meta)
-        if not is_valid:
-            logger.info(
-                f"Ignoring PWM cache due to {reason}: {pwm_fitted_file}"
-            )
-            use_cache = False
+    if force_recompute and os.path.exists(pwm_fitted_file):
+        logger.info(f"Force recompute enabled, ignoring cache: {pwm_fitted_file}")
 
-    if use_cache:
-        logger.info(f"Found cached PWM fitted file: {pwm_fitted_file}, loading directly.")
-        try:
-            results = _read_yaml_dict(pwm_fitted_file)
-            is_payload_valid, reason = _validate_stage_cache_payload(
-                "pwm", results, with_signal
-            )
-        except Exception as exc:
-            is_payload_valid = False
-            reason = f"unreadable-cache: {exc}"
+    _reset_state_fields(state, ("azimuths", "zeniths", "directions", "chi_squares"))
 
-        if is_payload_valid:
-            _reset_state_fields(state, PWM_STATE_FIELDS)
-            for key, result in results.items():
-                state["times"][key] = result["time"]
-                state["signals"][key] = result.get("signal", None) if with_signal else None
-                state["du_ids"][key] = result.get("du_id", None)
-                state["event_numbers"][key] = result.get("event_number", None)
-                state["index"][key] = result.get("index", None)
-                state["run_numbers"][key] = result.get("run_number", state["run_numbers"].get(key, None))
-                state["datetimes"][key] = result.get("datetime", state["datetimes"].get(key, None))
-                state["gps_times"][key] = result.get("gps_time", state["gps_times"].get(key, None))
-                state["files"][key] = result.get("file", state["files"].get(key, matching_file))
-                state["azimuths"][key] = result.get("azimuth", None)
-                state["zeniths"][key] = result.get("zenith", None)
-                state["directions"][key] = np.array([
-                    result.get("x", None),
-                    result.get("y", None),
-                    result.get("z", None),
-                ])
-                state["chi_squares"][key] = result.get("chi_square", None)
+    directions, zeniths, azimuths, chi_squares = fe_pwm.plane_wave_model(
+        state["times"],
+        detector_positions,
+        detector_positions_by_event=detector_positions_by_event,
+    )
 
-            _canonicalize_state_keys(
-                state,
-                state["directions"].keys(),
-                PWM_STATE_FIELDS,
-                "run-pwm-cache",
-            )
-        else:
-            logger.warning(
-                f"Invalid PWM cache payload in {pwm_fitted_file}: {reason}; falling back to recompute."
-            )
-            use_cache = False
-
-    if not use_cache:
-        if force_recompute and os.path.exists(pwm_fitted_file):
-            logger.info(f"Force recompute enabled, ignoring cache: {pwm_fitted_file}")
-
-        _reset_state_fields(
-            state,
-            (
-                "azimuths",
-                "zeniths",
-                "directions",
-                "chi_squares",
-            ),
-        )
-
-        directions, zeniths, azimuths, chi_squares = fe_pwm.plane_wave_model(
+    if not skip_pwf_refine:
+        directions, azimuths, zeniths, chi_squares = fe_pwf_refine.refine_directions(
             state["times"],
             detector_positions,
+            directions,
+            azimuths,
+            zeniths,
+            chi_squares,
             detector_positions_by_event=detector_positions_by_event,
         )
 
-        if not skip_pwf_refine:
-            directions, azimuths, zeniths, chi_squares = fe_pwf_refine.refine_directions(
-                state["times"],
-                detector_positions,
-                directions,
-                azimuths,
-                zeniths,
-                chi_squares,
-                detector_positions_by_event=detector_positions_by_event,
-            )
+    results = {}
+    for key in directions.keys():
+        direction = directions[key]
+        results[key] = {
+            "run_number": state["run_numbers"].get(key, None),
+            "event_number": state["event_numbers"].get(key, None),
+            "datetime": state["datetimes"].get(key, None),
+            "gps_time": state["gps_times"].get(key, None),
+            "du_id": state["du_ids"][key],
+            "file": state["files"].get(key, None),
+            "index": state["index"].get(key, None),
+            "time": state["times"][key],
+            "chi_square": chi_squares[key],
+            "det_pos": _det_pos_payload(
+                key, state["du_ids"][key], detector_positions_by_event
+            ),
+            "zenith": zeniths[key],
+            "azimuth": azimuths[key],
+            "x": float(direction[0]),
+            "y": float(direction[1]),
+            "z": float(direction[2]),
+        }
+        if results[key]["det_pos"] is None:
+            del results[key]["det_pos"]
+        if with_signal:
+            results[key]["signal"] = state["signals"][key]
 
-        results = {}
-        for key in directions.keys():
-            direction = directions[key]
-            results[key] = {
-                "run_number": state["run_numbers"].get(key, None),
-                "event_number": state["event_numbers"].get(key, None),
-                "datetime": state["datetimes"].get(key, None),
-                "gps_time": state["gps_times"].get(key, None),
-                "du_id": state["du_ids"][key],
-                "file": state["files"].get(key, None),
-                "index": state["index"].get(key, None),
-                "time": state["times"][key],
-                "chi_square": chi_squares[key],
-                "det_pos": _det_pos_payload(
-                    key, state["du_ids"][key], detector_positions_by_event
-                ),
-                "zenith": zeniths[key],
-                "azimuth": azimuths[key],
-                "x": float(direction[0]),
-                "y": float(direction[1]),
-                "z": float(direction[2]),
-            }
-            if results[key]["det_pos"] is None:
-                del results[key]["det_pos"]
-            if with_signal:
-                results[key]["signal"] = state["signals"][key]
+    logger.info(f"Plane wave fitting completed for {len(results)} events, writing cache to {pwm_fitted_file}")
+    _write_yaml_dict(pwm_fitted_file, results)
+    _write_cache_meta(pwm_meta_file, expected_meta)
 
-        logger.info(f"Plane wave fitting completed for {len(results)} events, writing cache to {pwm_fitted_file}")
-        _write_yaml_dict(pwm_fitted_file, results)
-        _write_cache_meta(pwm_meta_file, expected_meta)
-        pwm_computed = True
+    for key, result in results.items():
+        for field in MATCHING_STATE_FIELDS + ("azimuths", "zeniths", "directions", "chi_squares"):
+            if field == "directions":
+                state[field][key] = np.array([result["x"], result["y"], result["z"]])
+            elif field == "signals":
+                state[field][key] = result.get("signal") if with_signal else None
+            elif field == "times":
+                state[field][key] = result["time"]
+            else:
+                state[field][key] = result.get(_ROW_MAP[field])
 
-        for key, result in results.items():
-            state["times"][key] = result["time"]
-            state["signals"][key] = result.get("signal", None) if with_signal else None
-            state["du_ids"][key] = result.get("du_id", None)
-            state["event_numbers"][key] = result.get("event_number", None)
-            state["index"][key] = result.get("index", None)
-            state["run_numbers"][key] = result.get("run_number", None)
-            state["datetimes"][key] = result.get("datetime", None)
-            state["gps_times"][key] = result.get("gps_time", None)
-            state["files"][key] = result.get("file", None)
-            state["azimuths"][key] = result.get("azimuth", None)
-            state["zeniths"][key] = result.get("zenith", None)
-            state["directions"][key] = np.array([result["x"], result["y"], result["z"]])
-            state["chi_squares"][key] = result.get("chi_square", None)
+    _canonicalize_state_keys(
+        state, state["directions"].keys(), PWM_STATE_FIELDS, "run-pwm",
+    )
 
-        _canonicalize_state_keys(
-            state,
-            state["directions"].keys(),
-            PWM_STATE_FIELDS,
-            "run-pwm-recompute",
-        )
-
-    _plot_pwm_if_needed(state, fig_prefix)
-    return state, pwm_computed
+    _plot_fit_if_needed(
+        state, fig_prefix, "PWM",
+        fe_plot.plot_reconstructed_positions_PWM,
+        fe_plot.plot_fitting_parameters_PWM,
+    )
+    return state, True
 
 
 def run_swm_stage(
@@ -952,12 +718,15 @@ def run_swm_stage(
     force_recompute,
     state,
     fig_prefix,
-    pwm_computed,
     detector_positions_by_event=None,
     extra_cache_inputs=None,
 ):
-    """Ensure SWM-stage data is available in memory and cache."""
-    swm_fitted_file = matching_file.replace(".yaml", "_SWM.yaml")
+    """Run the spherical-wave fit; returns ``(state, computed)``.
+
+    Like PWM, the stage always recomputes: the PWM stage always reports "computed",
+    so the SWM cache hit is never taken; the cache is write-only.
+    """
+    swm_fitted_file = _stage_path(matching_file, "_SWM")
     swm_meta_file = _meta_file_for(swm_fitted_file)
     expected_meta = _build_stage_cache_meta(
         "swm",
@@ -969,122 +738,66 @@ def run_swm_stage(
         },
     )
 
-    use_cache = os.path.exists(swm_fitted_file) and not force_recompute and not pwm_computed
-    if use_cache:
-        is_valid, reason = _cache_meta_is_valid(swm_meta_file, expected_meta)
-        if not is_valid:
-            logger.info(
-                f"Ignoring SWM cache due to {reason}: {swm_fitted_file}"
-            )
-            use_cache = False
+    if force_recompute and os.path.exists(swm_fitted_file):
+        logger.info(f"Force recompute enabled, ignoring cache: {swm_fitted_file}")
 
-    if use_cache:
-        logger.info(f"Found cached SWM fitted file: {swm_fitted_file}, loading directly.")
-        try:
-            results = _read_yaml_dict(swm_fitted_file)
-            is_payload_valid, reason = _validate_stage_cache_payload(
-                "swm", results, with_signal
-            )
-        except Exception as exc:
-            is_payload_valid = False
-            reason = f"unreadable-cache: {exc}"
+    seed_directions = dict(state["directions"])
+    _reset_state_fields(state, ("directions", "chi_squares"))
+    directions, chi_squares, new_matches = fe_swm.spherical_wave_model(
+        state["times"],
+        detector_positions,
+        seed_directions,
+        detector_positions_by_event=detector_positions_by_event,
+        prune_du1=True,
+        prune_du2=False,
+    )
 
-        if is_payload_valid:
-            _reset_state_fields(state, SWM_STATE_FIELDS)
-            for key, result in results.items():
-                state["times"][key] = result["time"]
-                state["signals"][key] = result.get("signal", None) if with_signal else None
-                state["chi_squares"][key] = result.get("chi_square", None)
-                state["du_ids"][key] = result.get("du_id", None)
-                state["event_numbers"][key] = result.get("event_number", None)
-                state["index"][key] = result.get("index", None)
-                state["run_numbers"][key] = result.get("run_number", state["run_numbers"].get(key, None))
-                state["datetimes"][key] = result.get("datetime", state["datetimes"].get(key, None))
-                state["gps_times"][key] = result.get("gps_time", state["gps_times"].get(key, None))
-                state["files"][key] = result.get("file", state["files"].get(key, matching_file))
-                state["azimuths"][key] = result.get("azimuth", None)
-                state["zeniths"][key] = result.get("zenith", None)
-                state["directions"][key] = np.array([
-                    result.get("x", None),
-                    result.get("y", None),
-                    result.get("z", None),
-                ])
+    results = {}
+    for key, new_match in new_matches.items():
+        results[key] = {
+            "run_number": state["run_numbers"].get(key, None),
+            "event_number": state["event_numbers"].get(key, None),
+            "datetime": state["datetimes"].get(key, None),
+            "gps_time": state["gps_times"].get(key, None),
+            "du_id": state["du_ids"][key],
+            "file": state["files"].get(key, None),
+            "index": state["index"].get(key, None),
+            "time": new_match,
+            "azimuth": float(state["azimuths"][key]),
+            "zenith": float(state["zeniths"][key]),
+            "x": float(directions[key][0]),
+            "y": float(directions[key][1]),
+            "z": float(directions[key][2]),
+            "chi_square": float(chi_squares[key]),
+            "det_pos": _det_pos_payload(
+                key, state["du_ids"][key], detector_positions_by_event
+            ),
+        }
+        if results[key]["det_pos"] is None:
+            del results[key]["det_pos"]
+        if with_signal:
+            results[key]["signal"] = state["signals"][key]
 
-            _canonicalize_state_keys(
-                state,
-                state["directions"].keys(),
-                SWM_STATE_FIELDS,
-                "run-swm-cache",
-            )
-        else:
-            logger.warning(
-                f"Invalid SWM cache payload in {swm_fitted_file}: {reason}; falling back to recompute."
-            )
-            use_cache = False
+    logger.info(f"Spherical wave fitting completed for {len(results)} events, writing cache to {swm_fitted_file}")
+    _write_yaml_dict(swm_fitted_file, results)
+    _write_cache_meta(swm_meta_file, expected_meta)
 
-    if not use_cache:
-        if force_recompute and os.path.exists(swm_fitted_file):
-            logger.info(f"Force recompute enabled, ignoring cache: {swm_fitted_file}")
+    for key, result in results.items():
+        state["chi_squares"][key] = result.get("chi_square", None)
+        state["directions"][key] = np.array([result["x"], result["y"], result["z"]])
 
-        seed_directions = dict(state["directions"])
-        _reset_state_fields(state, ("directions", "chi_squares"))
-        directions, chi_squares, new_matches = fe_swm.spherical_wave_model(
-            state["times"],
-            detector_positions,
-            seed_directions,
-            detector_positions_by_event=detector_positions_by_event,
-            prune_du1=True,
-            prune_du2=False,
-        )
+    _canonicalize_state_keys(
+        state, state["directions"].keys(), PWM_STATE_FIELDS, "run-swm",
+    )
 
-        results = {}
-        for key, new_match in new_matches.items():
-            results[key] = {
-                "run_number": state["run_numbers"].get(key, None),
-                "event_number": state["event_numbers"].get(key, None),
-                "datetime": state["datetimes"].get(key, None),
-                "gps_time": state["gps_times"].get(key, None),
-                "du_id": state["du_ids"][key],
-                "file": state["files"].get(key, None),
-                "index": state["index"].get(key, None),
-                "time": new_match,
-                "azimuth": float(state["azimuths"][key]),
-                "zenith": float(state["zeniths"][key]),
-                "x": float(directions[key][0]),
-                "y": float(directions[key][1]),
-                "z": float(directions[key][2]),
-                "chi_square": float(chi_squares[key]),
-                "det_pos": _det_pos_payload(
-                    key, state["du_ids"][key], detector_positions_by_event
-                ),
-            }
-            if results[key]["det_pos"] is None:
-                del results[key]["det_pos"]
-            if with_signal:
-                results[key]["signal"] = state["signals"][key]
-
-        logger.info(f"Spherical wave fitting completed for {len(results)} events, writing cache to {swm_fitted_file}")
-        _write_yaml_dict(swm_fitted_file, results)
-        _write_cache_meta(swm_meta_file, expected_meta)
-
-        for key, result in results.items():
-            state["chi_squares"][key] = result.get("chi_square", None)
-            state["directions"][key] = np.array([result["x"], result["y"], result["z"]])
-
-        _canonicalize_state_keys(
-            state,
-            state["directions"].keys(),
-            SWM_STATE_FIELDS,
-            "run-swm-recompute",
-        )
-
-    _plot_swm_if_needed(state, fig_prefix)
-    return state
+    _plot_fit_if_needed(
+        state, fig_prefix, "SWM",
+        fe_plot.plot_reconstructed_positions_SWM,
+        fe_plot.plot_fitting_parameters_SWM,
+    )
+    return state, True
 
 
-# =========================
-# Main entry point (main)
-# =========================
 def main(
     matching_file,
     fig_name,
@@ -1094,25 +807,22 @@ def main(
     skip_fingerprint=False,
     skip_footprint=False,
     skip_ringcut=False,
+    min_detectors=5,
+    skip_pwf_refine=False,
 ):
-    """
-    Main workflow:
-      1. Derive the detector layout from the YAML's per-event ``du_xyz``
-      2. Fail loudly when the YAML carries no ``du_xyz``
-      3. Read and filter matching data (call optimized_read_matching_times)
-      4. Use plane wave model and spherical wave model for fitting and plotting, save results
-    """
-    # Configure loguru to replace the root logging configuration
     logger.info(f"Start processing: {matching_file}")
 
-    # 数据形态判别：trigger 数据没有逐事例布局也没有 truth 块；仿真数据带 truth 块
-    # （starshape 另带逐事例 ``det_pos``）。main.py 不做任何标定：时间偏移由
-    # loop.py 的 time_calibration 步骤施加，坐标以 RTK 记录（YAML 的 du_xyz）为准。
-    detector_positions_by_event, is_simulation = _load_det_pos_by_event(matching_file)
-    is_trigger_layout = detector_positions_by_event is None and not is_simulation
+    try:
+        payload = _read_yaml_dict(matching_file)
+    except OSError as exc:
+        logger.error(f"{matching_file}: {exc}")
+        return 2
+    if not isinstance(payload, dict):
+        logger.error("{}: top-level YAML is not a mapping", matching_file)
+        return 2
 
-    # 坐标只来自 YAML 的 du_xyz: 落成一张表供各阶段读取(逐事例布局仍用 by_event)。
-    det_pos_file = _det_pos_table_from_yaml(matching_file)
+    detector_positions_by_event, has_truth = _load_det_pos_by_event(payload)
+    det_pos_file = _det_pos_table_from_yaml(matching_file, payload)
     if det_pos_file is None and detector_positions_by_event is None:
         logger.error(
             "{} 里没有 du_xyz, 也没有逐事例 det_pos; 位置信息必须随 YAML 提供 "
@@ -1122,13 +832,8 @@ def main(
         )
         return 2
 
-    if is_trigger_layout:
-        logger.info("Trigger layout: no calibration applied (coordinates come from {})", det_pos_file)
-    elif is_simulation and detector_positions_by_event is None:
-        logger.info(
-            "Simulation YAML {} carries no per-event det_pos; using the static layout",
-            matching_file,
-        )
+    if detector_positions_by_event is None:
+        logger.info("Static layout table {} (simulation YAML: {})", det_pos_file, has_truth)
     else:
         logger.info(
             "Loaded per-event detector coordinates from {} for {} events",
@@ -1136,26 +841,19 @@ def main(
             len(detector_positions_by_event),
         )
 
-    if det_pos_file is not None and os.path.exists(det_pos_file):
+    if det_pos_file is not None:
         try:
             detector_positions = load_data_from_file(det_pos_file)
         except (FileNotFoundError, ValueError) as exc:
             logger.error(f"Failed to load detector position file {det_pos_file}: {exc}")
             return 2
-    elif detector_positions_by_event is not None:
-        # No static file, but every event carries its own layout: seed an empty
-        # fallback map (used only if an event is missing from the by-event map).
-        logger.info(
-            "Detector position file {} not found; using per-event coordinates only.",
-            det_pos_file,
-        )
-        detector_positions = {}
     else:
-        logger.error(f"Detector position file does not exist: {det_pos_file}")
-        return 2
-    metadata = _load_event_metadata_map(matching_file)
+        logger.info("No static layout table; using per-event coordinates only.")
+        detector_positions = {}
 
-    if is_simulation and detector_positions_by_event is None and detector_positions:
+    metadata = _load_event_metadata_map(payload)
+
+    if has_truth and detector_positions_by_event is None and detector_positions:
         # CoREAS embeds no layout, so the static table must cover every DU of every
         # event; otherwise the fits silently drop antennas (or, worse, fit a foreign
         # array). Fail loudly instead of writing empty/incorrect stage caches.
@@ -1181,81 +879,59 @@ def main(
             )
             return 2
 
-    # Ensure plots are written into the same directory as the input matching file
-    # If matching_file is relative, convert to absolute first
     output_dir = os.path.dirname(os.path.abspath(matching_file))
     if fig_name is None:
         fig_name = os.path.basename(matching_file).replace(".yaml", "")
     fig_prefix = os.path.join(output_dir, fig_name)
     state = _new_stage_state()
-    matching_computed = False
-    fingerprint_computed = False
-    pwm_computed = False
-    
-    state, matching_computed = skip_matching_stage(metadata, with_signal, state)
+    stage_file = matching_file
+
+    # run_matching_stage consumes this state; the skip branch keeps it as the result.
+    state = load_matching_source_metadata(metadata, with_signal, state)
     if skip_matching:
         logger.info("Skipping matching stage")
-        matching_computed=True
     else:
-        logger.info('Running matching stage with matching_file {}', matching_file)
+        logger.info('Running matching stage with matching_file {}', stage_file)
         state, matching_computed = run_matching_stage(
-            matching_file,
+            stage_file,
             metadata,
             det_pos_file,
             with_signal,
             force_recompute,
             state,
-            min_detectors=args.min_detectors,
+            min_detectors=min_detectors,
         )
-        
-        matching_file = matching_file.replace(".yaml", "_matched.yaml")
-        
         if not matching_computed:
             logger.warning("No events after matching stage, skipping subsequent stages.")
             return 0
+        stage_file = _stage_path(stage_file, "_matched")
         logger.info('Finished matching stage')
-        
-    state, fingerprint_computed = skip_fingerprint_stage(
-        matching_file,
-        with_signal,
-        state,
-    )
+
     if skip_fingerprint:
         logger.info("Skipping fingerprint stage")
-        fingerprint_computed = True
+        state = load_fingerprint_source_metadata(stage_file, with_signal, state)
     else:
-        logger.info('Running fingerprint stage with matching_file={}', matching_file)
-        state, fingerprint_computed = run_fingerprint_stage(
-            matching_file,
-            metadata,
-            det_pos_file,
-            with_signal,
-            force_recompute,
-            state,
-            matching_computed,
+        logger.info('Running fingerprint stage with matching_file={}', stage_file)
+        state, _ = run_fingerprint_stage(
+            stage_file, with_signal, force_recompute, state
         )
-        
-        matching_file = matching_file.replace(".yaml", "_fingerprint.yaml")
+        stage_file = _stage_path(stage_file, "_fingerprint")
         logger.info('Finished fingerprint stage')
-        
-    logger.info('Running PWM stage with matching_file={}', matching_file)
-    state, pwm_computed = run_pwm_stage(
-        matching_file,
+
+    logger.info('Running PWM stage with matching_file={}', stage_file)
+    state, _ = run_pwm_stage(
+        stage_file,
         detector_positions,
         det_pos_file,
         with_signal,
         force_recompute,
         state,
         fig_prefix,
-        fingerprint_computed,
         detector_positions_by_event=detector_positions_by_event,
-        skip_pwf_refine=args.skip_pwf_refine,
+        skip_pwf_refine=skip_pwf_refine,
     )
     logger.info('Finished PWM stage')
 
-    # ===== 定制化筛选子程序（默认启用，可 --skip-footprint / --skip-ringcut 关闭）=====
-    # 独立子程序位于 find_event/shower_footprint_filter.py：
-    # 仅过滤内存中的 state（PWM 与 SWM 之间），不改任何现有阶段逻辑与缓存文件约定。
     if skip_footprint and skip_ringcut:
         logger.info("Customized cuts skipped (both --skip-footprint and --skip-ringcut)")
         cut_meta = None
@@ -1268,7 +944,6 @@ def main(
             run_footprint=not skip_footprint,
             run_ring=not skip_ringcut,
         )
-        # 记录判据配置到 SWM 缓存签名，避免不同判据配置间错误复用缓存
         cut_meta = {
             "customized_cuts": {
                 "footprint": bool(not skip_footprint),
@@ -1278,43 +953,37 @@ def main(
         if not state["directions"]:
             logger.warning("No events left after customized cuts; skipping subsequent stages.")
             return 0
-    
-    logger.info('Running SWM stage with matching_file={}', matching_file)
-    run_swm_stage(
-        matching_file,
+
+    logger.info('Running SWM stage with matching_file={}', stage_file)
+    state, _ = run_swm_stage(
+        stage_file,
         detector_positions,
         det_pos_file,
         with_signal,
         force_recompute,
         state,
         fig_prefix,
-        pwm_computed,
         detector_positions_by_event=detector_positions_by_event,
         extra_cache_inputs=cut_meta,
     )
     logger.info('Finished SWM stage')
 
-    logger.info('Running PWM stage with matching_file={}', matching_file)
-    state, pwm_computed = run_pwm_stage(
-        matching_file,
+    logger.info('Running PWM stage with matching_file={}', stage_file)
+    state, _ = run_pwm_stage(
+        stage_file,
         detector_positions,
         det_pos_file,
         with_signal,
         force_recompute,
         state,
         fig_prefix,
-        fingerprint_computed,
         detector_positions_by_event=detector_positions_by_event,
-        skip_pwf_refine=args.skip_pwf_refine,
+        skip_pwf_refine=skip_pwf_refine,
     )
     logger.info('Finished PWM stage')
-    
     return 0
 
 
-# =========================
-# CLI entry: Compatible with original call (matching_file, fig_name, with_signal) and new --det-pos parameter
-# =========================
 if __name__ == "__main__":
     args = parse_args(sys.argv)
     raise SystemExit(
@@ -1327,5 +996,7 @@ if __name__ == "__main__":
             skip_fingerprint=args.skip_fingerprint,
             skip_footprint=args.skip_footprint,
             skip_ringcut=args.skip_ringcut,
+            min_detectors=args.min_detectors,
+            skip_pwf_refine=args.skip_pwf_refine,
         )
     )
