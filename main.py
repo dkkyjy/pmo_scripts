@@ -39,7 +39,7 @@ def _load_event_metadata_map(source):
             "file": payload.get("file", None),
             "index": payload.get("index", None),
             "truth": payload.get("truth", None),
-            "det_pos": payload.get("det_pos", None),
+            "efield_config": payload.get("efield_config", None),
             "du_gps": payload.get("du_gps", None),
             "du_xyz": payload.get("du_xyz", None),
         }
@@ -349,21 +349,6 @@ def _required_fields_for_stage(stage, with_signal):
     return required
 
 
-def _det_pos_payload(event_key, du_ids, positions_by_event):
-    if not positions_by_event:
-        return None
-    coords = positions_by_event.get(event_key)
-    if not coords:
-        return None
-    out = {}
-    for du_id in du_ids or ():
-        position = coords.get(int(du_id))
-        if position is None:
-            continue
-        out[str(du_id)] = [float(v) for v in position]
-    return out or None
-
-
 def _validate_stage_cache_payload(stage, payload, with_signal):
     if not isinstance(payload, dict):
         return False, "top-level payload is not a dict"
@@ -545,9 +530,9 @@ def run_matching_stage(
                 "du_id": du_ids[key],
                 "time": times[key],
             }
-            # 仿真标记与原始布局必须穿过 _matched.yaml: 前者决定重跑时的布局判定,
-            # 后者让下游(含再次 main.py)仍能看到读者写出的 du_gps/du_xyz
-            for carried in ("truth", "det_pos", "du_gps", "du_xyz"):
+            # 仿真真值/配置与原始布局必须穿过每个阶段缓存: truth 决定重跑时的布局判定,
+            # du_gps/du_xyz 让下游(含再次 main.py)仍能看到读者写出的原始信息
+            for carried in ("truth", "efield_config", "du_gps", "du_xyz"):
                 if meta.get(carried) is not None:
                     results[key][carried] = meta[carried]
             if with_signal:
@@ -674,20 +659,15 @@ def run_pwm_stage(
             "index": state["index"].get(key, None),
             "time": state["times"][key],
             "chi_square": chi_squares[key],
-            "det_pos": _det_pos_payload(
-                key, state["du_ids"][key], detector_positions_by_event
-            ),
             "zenith": zeniths[key],
             "azimuth": azimuths[key],
             "x": float(direction[0]),
             "y": float(direction[1]),
             "z": float(direction[2]),
         }
-        if results[key]["det_pos"] is None:
-            del results[key]["det_pos"]
         if with_signal:
             results[key]["signal"] = state["signals"][key]
-        for carried in ("du_gps", "du_xyz"):
+        for carried in ("du_gps", "du_xyz", "truth", "efield_config"):
             value = (metadata.get(key) or {}).get(carried)
             if value is not None:
                 results[key][carried] = value
@@ -780,15 +760,10 @@ def run_swm_stage(
             "y": float(directions[key][1]),
             "z": float(directions[key][2]),
             "chi_square": float(chi_squares[key]),
-            "det_pos": _det_pos_payload(
-                key, state["du_ids"][key], detector_positions_by_event
-            ),
         }
-        if results[key]["det_pos"] is None:
-            del results[key]["det_pos"]
         if with_signal:
             results[key]["signal"] = state["signals"][key]
-        for carried in ("du_gps", "du_xyz"):
+        for carried in ("du_gps", "du_xyz", "truth", "efield_config"):
             value = (metadata.get(key) or {}).get(carried)
             if value is not None:
                 results[key][carried] = value
