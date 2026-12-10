@@ -215,10 +215,10 @@ def _det_pos_table_from_yaml(matching_file, payload=None) -> str | None:
 
     内容不变时不重写: mtime 是下游每个 stage 的缓存输入。
     """
-    candidates = [(matching_file, payload)] if payload is not None else []
-    candidates.append(
-        (os.path.splitext(matching_file)[0] + "_position.yaml", None)
-    )
+    candidates = [
+        (matching_file, payload),
+        (os.path.splitext(matching_file)[0] + "_position.yaml", None),
+    ]
     rows = {}
     for candidate, candidate_payload in candidates:
         if candidate_payload is None and not os.path.exists(candidate):
