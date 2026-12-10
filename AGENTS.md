@@ -122,7 +122,7 @@ python reconstruction_candidate/run_parallel_reconstruction_fixed.py \
     --candidates Trigger_x_fingerprint_SWM.yaml --ncores 8 --det-pos position/du_coords_CoreasDC2.txt
 ```
 
-Useful bounding flags for a first run: `--limit`, `--max-events`, `--only-read`,
+Useful bounding flags for a first run: `--limit` (stops the date scan early), `--max-events`, `--only-read`,
 `--skip-read`, `--force-recompute`, `--skip-pwf-refine` (main.py only — `loop.py` never
 forwards it). `--left`/`--right` are per-reader: the trigger `read_trace.py` path receives
 them under `--with-signal` (`loop.py:597-599`), the coreas reader under `--with-signal`

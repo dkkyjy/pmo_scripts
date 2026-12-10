@@ -119,13 +119,13 @@ python loop.py --reader starshape \
 | `--reader` | `trigger` | 输入布局：`trigger` / `coreas` / `starshape` |
 | `--base-path` | `/mnt/sdb2/users/m/mapx/DunhuangData/ROOTFile/TD` | trigger：含 `base-path/<date>/Trigger*.root` 的目录；coreas：递归扫描 `adc_*.root` 的目录；starshape：递归扫描 `*[sS]tshp*.root`（大小写不敏感，兼容 `Stshp_...` / `..._stshp_...`）的目录，或单个 `*[sS]tshp*.root` 文件 |
 | `--out-dir-base` | `../Reco_Dir` | 输出根目录（trigger 按 `yyyy/mm/dd` 组织；coreas/starshape 分别固定落在 `coreas/`、`starshape/`） |
-| `--run` | 关 | 实际执行，否则仅打印 |
+| `--run` | 关 | 实际执行；否则仅打印命令（不创建输出目录、不写文件） |
 | `--jobs` | `1` | 并行 worker 数 |
 | `--limit` | `0` | 限制处理文件数（0=全部） |
 | `--skip-read` | 关 | 跳过 read 阶段 |
 | `--skip-position` | 关 | 跳过 rtk 位置步骤（不写 `_position.yaml`） |
 | `--skip-time-calibration` | 关 | 跳过时间标定步骤（不写 `_toffset.yaml`；事例保持原始时间，`main.py` 不再补标） |
-| `--only-read` | 关 | 只跑 read 阶段，不跑 `main.py` |
+| `--only-read` | 关 | 只跑 read（trigger 另加 rtk 位置 + 时间标定），不跑 `main.py` 与 PDF 合并 |
 | `--with-signal` | 关 | 读取波形/幅值，并让 `main.py` 处理信号 |
 | `--left` / `--right` | `0` / `512` | `read_trace`（trigger）与 coreas reader 的采样窗口区间；starshape 无窗口概念，不透传 |
 | `--channel` | `XY` | 匹配文件通道后缀：`F`/`X`/`Y`/`Z`/`XY` |
