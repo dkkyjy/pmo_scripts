@@ -40,6 +40,8 @@ def _load_event_metadata_map(source):
             "index": payload.get("index", None),
             "truth": payload.get("truth", None),
             "det_pos": payload.get("det_pos", None),
+            "du_gps": payload.get("du_gps", None),
+            "du_xyz": payload.get("du_xyz", None),
         }
     return metadata
 
@@ -543,8 +545,9 @@ def run_matching_stage(
                 "du_id": du_ids[key],
                 "time": times[key],
             }
-            # 仿真标记必须穿过 _matched.yaml，否则从它重跑会被当成 trigger 数据
-            for carried in ("truth", "det_pos"):
+            # 仿真标记与原始布局必须穿过 _matched.yaml: 前者决定重跑时的布局判定,
+            # 后者让下游(含再次 main.py)仍能看到读者写出的 du_gps/du_xyz
+            for carried in ("truth", "det_pos", "du_gps", "du_xyz"):
                 if meta.get(carried) is not None:
                     results[key][carried] = meta[carried]
             if with_signal:
@@ -614,6 +617,7 @@ def run_pwm_stage(
     force_recompute,
     state,
     fig_prefix,
+    metadata=None,
     detector_positions_by_event=None,
     skip_pwf_refine=False,
 ):
@@ -637,6 +641,7 @@ def run_pwm_stage(
     if force_recompute and os.path.exists(pwm_fitted_file):
         logger.info(f"Force recompute enabled, ignoring cache: {pwm_fitted_file}")
 
+    metadata = metadata or {}
     _reset_state_fields(state, ("azimuths", "zeniths", "directions", "chi_squares"))
 
     directions, zeniths, azimuths, chi_squares = fe_pwm.plane_wave_model(
@@ -682,6 +687,10 @@ def run_pwm_stage(
             del results[key]["det_pos"]
         if with_signal:
             results[key]["signal"] = state["signals"][key]
+        for carried in ("du_gps", "du_xyz"):
+            value = (metadata.get(key) or {}).get(carried)
+            if value is not None:
+                results[key][carried] = value
 
     logger.info(f"Plane wave fitting completed for {len(results)} events, writing cache to {pwm_fitted_file}")
     _write_yaml_dict(pwm_fitted_file, results)
@@ -718,6 +727,7 @@ def run_swm_stage(
     force_recompute,
     state,
     fig_prefix,
+    metadata=None,
     detector_positions_by_event=None,
     extra_cache_inputs=None,
 ):
@@ -741,6 +751,7 @@ def run_swm_stage(
     if force_recompute and os.path.exists(swm_fitted_file):
         logger.info(f"Force recompute enabled, ignoring cache: {swm_fitted_file}")
 
+    metadata = metadata or {}
     seed_directions = dict(state["directions"])
     _reset_state_fields(state, ("directions", "chi_squares"))
     directions, chi_squares, new_matches = fe_swm.spherical_wave_model(
@@ -777,6 +788,10 @@ def run_swm_stage(
             del results[key]["det_pos"]
         if with_signal:
             results[key]["signal"] = state["signals"][key]
+        for carried in ("du_gps", "du_xyz"):
+            value = (metadata.get(key) or {}).get(carried)
+            if value is not None:
+                results[key][carried] = value
 
     logger.info(f"Spherical wave fitting completed for {len(results)} events, writing cache to {swm_fitted_file}")
     _write_yaml_dict(swm_fitted_file, results)
@@ -927,6 +942,7 @@ def main(
         force_recompute,
         state,
         fig_prefix,
+        metadata=metadata,
         detector_positions_by_event=detector_positions_by_event,
         skip_pwf_refine=skip_pwf_refine,
     )
@@ -963,6 +979,7 @@ def main(
         force_recompute,
         state,
         fig_prefix,
+        metadata=metadata,
         detector_positions_by_event=detector_positions_by_event,
         extra_cache_inputs=cut_meta,
     )
@@ -977,6 +994,7 @@ def main(
         force_recompute,
         state,
         fig_prefix,
+        metadata=metadata,
         detector_positions_by_event=detector_positions_by_event,
         skip_pwf_refine=skip_pwf_refine,
     )
