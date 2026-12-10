@@ -118,7 +118,7 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
         encoding="utf-8",
     )
 
-    out = rp.write_position_yaml(str(src), str(tmp_path / "x_position.yaml"), csv_path)
+    _, out = rp.position_yaml(str(src), str(tmp_path / "x_position.yaml"), csv_path)
     data = yaml.safe_load(open(out))
 
     # 数值原样取自 CSV 记录, 不旋转
@@ -153,6 +153,18 @@ def test_position_payload_returns_new_payload_and_keeps_input(tmp_path):
     assert out is not payload and "du_xyz" not in payload
     assert out["du_xyz"] == {"1": [10.0, 11.0, 12.0], "2": [20.0, 21.0, 22.0]}  # 99 没有 GPS
     assert out["time"] is payload["time"]          # 其它字段原样带过去
+
+
+def test_crosswalk_rejects_layout_point_beyond_tolerance(tmp_path):
+    """布局点偏离 CSV 记录 >_CROSSWALK_TOL_M 时不跨接, 回落 GPS 最近邻。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    layout = tmp_path / "layout.txt"
+    layout.write_text("1 16.0 -11.0 12.0\n", encoding="utf-8")   # 距 p1 (10,11) 6 m
+
+    data, _ = rp.position_yaml(_yaml_dict({1: (40.002, 94.0, 1210.0)}),
+                               csv_path=csv_path, du_layout=str(layout))
+
+    assert data["1"]["du_xyz"] == {"1": [20.0, 21.0, 22.0]}       # GPS 指向 p2
 
 
 def test_position_yaml_path_suffix():
@@ -190,5 +202,5 @@ def test_readers_accept_path_objects(tmp_path):
 
     data, _ = rp.position_yaml(src, csv_path=csv_path)   # Path 输入
     assert data["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0]}
-    out = rp.write_position_yaml(src, tmp_path / "x_position.yaml", csv_path)   # Path 输出
+    _, out = rp.position_yaml(src, tmp_path / "x_position.yaml", csv_path)     # Path 输出
     assert yaml.safe_load(open(out))["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0]}

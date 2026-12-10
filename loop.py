@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Tuple
 
+from calibration.rtk_positions import position_yaml_path  # noqa: E402
 from logger_config import logger
 
 try:
@@ -444,11 +445,6 @@ def matching_yaml_path(
     return str(out_dir / (file_name + ".yaml"))
 
 
-def position_yaml_path(source_yaml: str) -> str:
-    """``<stem>.yaml`` -> ``<stem>_position.yaml``."""
-    return source_yaml.replace(".yaml", "_position.yaml")
-
-
 def make_position_command(
     file_path: str,
     date: str,
@@ -472,7 +468,7 @@ def make_position_command(
         "--frame",
         frame,
         "--output",
-        source.replace(".yaml", "_position.yaml"),
+        position_yaml_path(source),
     ]
     if csv_path:
         cmd += ["--csv", csv_path]
