@@ -280,7 +280,8 @@ Trigger_xxx.yaml                    # read 阶段产出（含 time、du_id）
   `t_0` 为浮点 ns；文件名不含日期，逐事件内嵌 `det_pos`。
 
 > 约定：每个 DU 在一次事件内最多触发一次，因此事件内 `du_id` 唯一，
-> 时间映射为一一对应的标量 `{du: t}`。所有 YAML 都带逐事件 `du_xyz`（`{du_id: [x,y,z]}`），
+> 时间映射为一一对应的标量 `{du: t}`。所有 YAML 都带逐事件 `du_xyz`（`{du_id: {x, y, z}}`；
+> `du_gps` 为 `{du_id: {lat, lon, alt}}`），
 > 这是 `main.py` 唯一的坐标来源；starshape 另含 `det_pos`（同一套数），用于判别仿真布局。
 
 **探测器坐标表**（`main.py` 从 YAML 的 `du_xyz` 派生；独立工具仍可用 `--det-pos` 传）

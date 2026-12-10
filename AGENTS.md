@@ -80,7 +80,7 @@ Invariants that are load-bearing:
 | `readroot/` | `common.py` (TTree detect, time maps, YAML IO), `read_header.py`/`read_trace.py` (trigger), `read_coreas.py`, `read_starshape.py` |
 | `find_event/` | **current**: `matching_times_graph.py`, `time_difference_fingerprint.py`, `plane_wave_model_gradient.py`, `pwf_refine.py`, `spherical_wave_model_nopenal.py`, `shower_footprint_filter.py`, `plotting.py`, `io.py`, `utils.py` |
 | `find_event/` (legacy, unreferenced) | `matching_times.py`, `plane_wave_model.py`, `spherical_wave_model.py`, `background_rejection.py` — only `matching_times` and `background_rejection` even appear in the package `__all__`; nothing imports them |
-| `find_event/` (legacy, import-load) | `estimation.py`, `time_offset.py` — `main.py:22` (`from find_event import estimation as fe_est`) imports `estimation`, which imports `time_offset` (`estimation.py:14`); `fe_est` is never dereferenced, but neither module is deletable without editing `main.py` first |
+| `find_event/` (legacy) | `estimation.py`, `time_offset.py` — imported by nothing since `main.py` dropped its unused `fe_est` import; both are deletable |
 | `reconstruction_candidate/` | authoritative `reconstruction_candidate_fluence_error_fixed.py` (three orchestrators only) + `reconstruction_common.py` / `reconstruction_antenna.py` / `reconstruction_io.py` / `reconstruction_direction.py` + `run_parallel_reconstruction_fixed.py`; legacy twins without `_fixed`; `tests/` |
 | `position/` | DU layout files (`ID x y z`, `#` = disabled DU, space **or** comma separated) + `*_du_pair_theoretical.csv` cache |
 | `calibration/` | `jul24_locked_xyz_additive_utc.csv` (time windows + per-DU xyz offsets) |
@@ -154,8 +154,8 @@ options; `--max-radius` is `coreas`-only.
   SWM YAML `x,y,z` is a *source point* in metres while `zenith/azimuth` are copied from PWM;
   cuts use `atan2(-y,-x)` and plots `atan2(y,x)`. `dw_err = NaN` is a sentinel for
   "not computed", not a bug.
-- `main()` reads the **module-global `args`** (module-level `args = None`, then `args.<field>` inside `main()`), set only under
-  `if __name__ == "__main__"` — calling `main.main(...)` programmatically raises `NameError`.
+- `main()` is **callable** from code: every switch it needs is a parameter (including
+  `min_detectors` and `skip_pwf_refine`); there is no module-level `args`.
 
 ## Important Files
 

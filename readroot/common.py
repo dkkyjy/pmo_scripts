@@ -232,7 +232,7 @@ def as_float(value) -> float:
 #     ``gps_alt`` — one value per triggered DU (the DU's own GPS module);
 #   * simulation: the run companion ``trun`` carries ``du_geoid`` =
 #     ``[lat_deg, lon_deg, alt_m]`` per DU.
-# Both map to ``{du_id: [lat, lon, alt]}`` and are written to the YAML as
+# Both map to ``{du_id: {lat, lon, alt}}`` and are written to the YAML as
 # ``du_gps`` only when present, so the schema stays backward compatible.
 # --------------------------------------------------------------------------- #
 GPS_EVENT_BRANCHES = ("gps_lat", "gps_long", "gps_alt")
@@ -243,32 +243,32 @@ def has_event_du_gps(data) -> bool:
     return all(branch in data for branch in GPS_EVENT_BRANCHES)
 
 
-def du_gps_from_event_arrays(data, du_id_list: List[List[int]]) -> List[Optional[Dict[str, List[float]]]]:
-    """Build per-event ``{du_id: [lat, lon, alt]}`` from ``teventadc`` gps_* branches.
+def du_gps_from_event_arrays(data, du_id_list: List[List[int]]) -> List[Optional[Dict[str, Dict[str, float]]]]:
+    """Build per-event ``{du_id: {lat, lon, alt}}`` from ``teventadc`` gps_* branches.
 
     Returns one entry per event, ``None`` where the branches carry no value.
     """
     lat_all = data["gps_lat"].tolist()
     lon_all = data["gps_long"].tolist()
     alt_all = data["gps_alt"].tolist()
-    out: List[Optional[Dict[str, List[float]]]] = []
+    out: List[Optional[Dict[str, Dict[str, float]]]] = []
     for index, du_ids in enumerate(du_id_list):
-        gps: Dict[str, List[float]] = {}
+        gps: Dict[str, Dict[str, float]] = {}
         for slot, du_id in enumerate(du_ids):
             try:
-                gps[str(int(du_id))] = [
-                    float(lat_all[index][slot]),
-                    float(lon_all[index][slot]),
-                    float(alt_all[index][slot]),
-                ]
+                gps[str(int(du_id))] = {
+                    "lat": float(lat_all[index][slot]),
+                    "lon": float(lon_all[index][slot]),
+                    "alt": float(alt_all[index][slot]),
+                }
             except (IndexError, TypeError, ValueError):
                 continue
         out.append(gps or None)
     return out
 
 
-def du_gps_from_run_tree(root_file) -> Optional[Dict[str, List[float]]]:
-    """Build ``{du_id: [lat, lon, alt]}`` from a ``trun`` tree's ``du_geoid``.
+def du_gps_from_run_tree(root_file) -> Optional[Dict[str, Dict[str, float]]]:
+    """Build ``{du_id: {lat, lon, alt}}`` from a ``trun`` tree's ``du_geoid``.
 
     ``du_geoid`` is ``[lat_deg, lon_deg, alt_m]`` per DU (verified against
     ``origin_geoid`` at the array centre). Returns ``None`` when the file has no
@@ -290,9 +290,11 @@ def du_gps_from_run_tree(root_file) -> Optional[Dict[str, List[float]]]:
     )
     if len(du_ids) != len(geoid) or geoid.shape[1] != 3:
         return None
-    gps: Dict[str, List[float]] = {}
+    gps: Dict[str, Dict[str, float]] = {}
     for du_id, row in zip(du_ids, geoid):
-        gps[str(int(du_id))] = [float(row[0]), float(row[1]), float(row[2])]
+        gps[str(int(du_id))] = {
+            "lat": float(row[0]), "lon": float(row[1]), "alt": float(row[2]),
+        }
     return gps or None
 
 
