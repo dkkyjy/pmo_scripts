@@ -1,6 +1,6 @@
 """用 YAML 里的逐天线 GPS 坐标选 RTK 记录, 坐标原样取该记录里的 X/Y/Z。
 
-YAML 由 ``readroot`` 写出 (``du_gps = {du_id: [lat_deg, lon_deg, alt_m]}``, 见
+YAML 由 ``readroot`` 写出 (``du_gps = {du_id: {lat, lon, alt}}``, 见
 ``readroot/common.py``); RTK 表是本目录的 ``GRAND_GP65_RTK_positions_with13.csv``
 (前两行是"参考系分组标签 + 列名"), 每个点给三套坐标
 ``X_North_m, Y_East_m, Z_Height_m``: ``new_cs`` / ``unit_one`` / ``gps_center``。
@@ -134,6 +134,19 @@ def _record_for(du_id, lat, lon, crosswalk: Dict[int, dict], table: List[dict]) 
     return row if row is not None else nearest_rtk_point(lat, lon, table)
 
 
+def _lat_lon_alt(value) -> Optional[Tuple[float, float, float]]:
+    """``{lat, lon, alt}`` (或旧的 ``[lat, lon, alt]``) -> 三元组。"""
+    if isinstance(value, dict):
+        try:
+            return (float(value["lat"]), float(value["lon"]), float(value["alt"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+    try:
+        return (float(value[0]), float(value[1]), float(value[2]))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def du_gps_from_payload(payload: dict) -> Dict[int, Tuple[float, float, float]]:
     """解析一个事例 payload 的 ``du_gps``, 返回 ``{du_id: (lat, lon, alt)}``。
 
@@ -143,10 +156,9 @@ def du_gps_from_payload(payload: dict) -> Dict[int, Tuple[float, float, float]]:
         raise ValueError("payload 必须是事例 dict")
     gps: Dict[int, Tuple[float, float, float]] = {}
     for du, value in (payload.get("du_gps") or {}).items():
-        try:
-            gps[int(du)] = (float(value[0]), float(value[1]), float(value[2]))
-        except (TypeError, ValueError, IndexError):
-            continue
+        parsed = _lat_lon_alt(value)
+        if parsed is not None:
+            gps[int(du)] = parsed
     return gps
 
 
@@ -200,7 +212,9 @@ def _attach_du_xyz(payload: dict, xyz: Dict[int, Tuple[float, float, float]]) ->
     for du in payload.get("du_id") or []:
         value = xyz.get(int(du))
         if value is not None:
-            kept[str(int(du))] = [float(value[0]), float(value[1]), float(value[2])]
+            kept[str(int(du))] = {
+                "x": float(value[0]), "y": float(value[1]), "z": float(value[2]),
+            }
     if kept:
         result["du_xyz"] = kept
     return result

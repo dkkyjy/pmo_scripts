@@ -40,7 +40,8 @@ def _write_csv(path):
 
 def _yaml_dict(du_gps):
     return {"1": {"event_number": 1, "du_id": [str(k) for k in du_gps],
-                  "du_gps": {str(k): list(v) for k, v in du_gps.items()}}}
+                  "du_gps": {str(k): {"lat": v[0], "lon": v[1], "alt": v[2]}
+                             for k, v in du_gps.items()}}}
 
 
 def test_load_rtk_table_reads_two_row_header_and_frames(tmp_path):
@@ -109,7 +110,8 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
     src.write_text(
         "'1':\n"
         "  du_id: ['1', '2']\n"
-        "  du_gps: {'1': [40.001, 94.0, 1205.0], '2': [40.002, 94.0, 1210.0]}\n"
+        "  du_gps: {'1': {lat: 40.001, lon: 94.0, alt: 1205.0}, "
+        "'2': {lat: 40.002, lon: 94.0, alt: 1210.0}}\n"
         "  time: {'1': 10, '2': 20}\n"
         "'2':\n"
         "  du_id: ['2']\n"
@@ -122,8 +124,11 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
     data = yaml.safe_load(open(out))
 
     # 数值原样取自 CSV 记录, 不旋转
-    assert data["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0], "2": [20.0, 21.0, 22.0]}
-    assert data["2"]["du_xyz"] == {"2": [20.0, 21.0, 22.0]}      # 只保留该事件的 DU
+    assert data["1"]["du_xyz"] == {
+        "1": {"x": 10.0, "y": 11.0, "z": 12.0},
+        "2": {"x": 20.0, "y": 21.0, "z": 22.0},
+    }
+    assert data["2"]["du_xyz"] == {"2": {"x": 20.0, "y": 21.0, "z": 22.0}}   # 只保留该事件的 DU
     assert data["1"]["time"] == {"1": 10, "2": 20}               # 原字段不动
 
 
@@ -136,10 +141,10 @@ def test_crosswalk_keys_records_by_du_id(tmp_path):
     layout.write_text("1 10.0 -11.0 12.0\n2 900.0 900.0 0.0\n", encoding="utf-8")
 
     data, _ = rp.position_yaml(src, csv_path=csv_path, du_layout=str(layout))
-    assert data["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0]}   # p1: 布局表命中, GPS(指向 p2)被忽略
+    assert data["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}   # p1: 布局表命中
 
     data, _ = rp.position_yaml(src, csv_path=csv_path)        # 默认布局表不含 DU 1
-    assert data["1"]["du_xyz"] == {"1": [20.0, 21.0, 22.0]}
+    assert data["1"]["du_xyz"] == {"1": {"x": 20.0, "y": 21.0, "z": 22.0}}
 
 
 def test_position_payload_returns_new_payload_and_keeps_input(tmp_path):
@@ -151,7 +156,10 @@ def test_position_payload_returns_new_payload_and_keeps_input(tmp_path):
     out = rp.position_payload(payload, csv_path=csv_path)
 
     assert out is not payload and "du_xyz" not in payload
-    assert out["du_xyz"] == {"1": [10.0, 11.0, 12.0], "2": [20.0, 21.0, 22.0]}  # 99 没有 GPS
+    assert out["du_xyz"] == {
+        "1": {"x": 10.0, "y": 11.0, "z": 12.0},
+        "2": {"x": 20.0, "y": 21.0, "z": 22.0},
+    }   # 99 没有 GPS
     assert out["time"] is payload["time"]          # 其它字段原样带过去
 
 
@@ -164,7 +172,17 @@ def test_crosswalk_rejects_layout_point_beyond_tolerance(tmp_path):
     data, _ = rp.position_yaml(_yaml_dict({1: (40.002, 94.0, 1210.0)}),
                                csv_path=csv_path, du_layout=str(layout))
 
-    assert data["1"]["du_xyz"] == {"1": [20.0, 21.0, 22.0]}       # GPS 指向 p2
+    assert data["1"]["du_xyz"] == {"1": {"x": 20.0, "y": 21.0, "z": 22.0}}       # GPS 指向 p2
+
+
+def test_legacy_list_shaped_du_gps_is_still_parsed(tmp_path):
+    """旧 YAML 的 ``{du: [lat, lon, alt]}`` 仍要能解析(磁盘上已有这类文件)。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    payload = {"1": {"du_id": ["1"], "du_gps": {"1": [40.001, 94.0, 1205.0]}}}
+
+    data, _ = rp.position_yaml(payload, csv_path=csv_path)
+
+    assert data["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}
 
 
 def test_position_yaml_path_suffix():
@@ -201,6 +219,6 @@ def test_readers_accept_path_objects(tmp_path):
     yaml.dump({"1": {"du_id": ["1"], "du_gps": {"1": [40.001, 94.0, 1205.0]}}}, open(src, "w"))
 
     data, _ = rp.position_yaml(src, csv_path=csv_path)   # Path 输入
-    assert data["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0]}
+    assert data["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}
     _, out = rp.position_yaml(src, tmp_path / "x_position.yaml", csv_path)     # Path 输出
-    assert yaml.safe_load(open(out))["1"]["du_xyz"] == {"1": [10.0, 11.0, 12.0]}
+    assert yaml.safe_load(open(out))["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}

@@ -231,8 +231,11 @@ def _det_pos_table_from_yaml(matching_file, payload=None) -> str | None:
                 continue
             for du, xyz in (item.get("du_xyz") or {}).items():
                 try:
-                    rows[int(du)] = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
-                except (TypeError, ValueError, IndexError):
+                    if isinstance(xyz, dict):
+                        rows[int(du)] = (float(xyz["x"]), float(xyz["y"]), float(xyz["z"]))
+                    else:                     # 旧缓存里的 [x, y, z]
+                        rows[int(du)] = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+                except (KeyError, TypeError, ValueError, IndexError):
                     continue
         if rows:
             logger.info(f"du_xyz 来自 {candidate}")

@@ -427,7 +427,12 @@ def read_coreas_file(
         }
         if det_pos_static:
             # run tree 的 du_xyz 是该仿真的权威布局; main.py 只从这里取坐标
-            du_xyz = {du: det_pos_static[du] for du in list_du_id if du in det_pos_static}
+            du_xyz = {
+                du: {"x": float(det_pos_static[du][0]),
+                     "y": float(det_pos_static[du][1]),
+                     "z": float(det_pos_static[du][2])}
+                for du in list_du_id if du in det_pos_static
+            }
             if du_xyz:
                 payload["du_xyz"] = du_xyz
         if du_gps_run:
