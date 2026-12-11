@@ -353,6 +353,10 @@ def read_starshape_file(
             "du_id": du_ids,
             "time": time_map,
             "det_pos": det_pos,
+            "du_xyz": {                   # main.py 的唯一坐标来源(与 det_pos 同一套数)
+                du: {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])}
+                for du, xyz in det_pos.items()
+            },
             "truth": truth,
             "efield_config": efield_config,
         }

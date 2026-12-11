@@ -153,7 +153,7 @@ def test_duplicate_du_id_keeps_rows_but_collapses_time(tmp_path):
 
     assert [int(v) for v in payload["du_id"]] == [5, 5, 7]     # 行不丢
     assert {k: int(v) for k, v in payload["time"].items()} == {"5": 200, "7": 300}
-    assert payload["du_gps"]["5"] == [40.2, 94.2, 1261.0]      # 后出现者覆盖
+    assert payload["du_gps"]["5"] == {"lat": 40.2, "lon": 94.2, "alt": 1261.0}  # 后出现者覆盖
 
 
 def test_missing_gps_branches_omit_du_gps(tmp_path):
@@ -180,7 +180,11 @@ def test_du_gps_matches_root_per_du(tmp_path):
         alt = np.atleast_1d(arrays["gps_alt"][index])
         last = {}
         for slot, du in enumerate(root_ids):
-            last[du] = [float(lat[slot]), float(lon[slot]), float(alt[slot])]
+            last[du] = {
+                "lat": float(lat[slot]),
+                "lon": float(lon[slot]),
+                "alt": float(alt[slot]),
+            }
         assert set(gps) == {str(du) for du in last}
         for du, value in last.items():
             assert gps[str(du)] == value, (event, du, gps[str(du)], value)

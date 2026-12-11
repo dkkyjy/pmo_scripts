@@ -39,7 +39,9 @@ def _write_csv(path):
 
 
 def _yaml_dict(du_gps):
-    return {"1": {"event_number": 1, "du_gps": {str(k): list(v) for k, v in du_gps.items()}}}
+    return {"1": {"event_number": 1, "du_id": [str(k) for k in du_gps],
+                  "du_gps": {str(k): {"lat": v[0], "lon": v[1], "alt": v[2]}
+                             for k, v in du_gps.items()}}}
 
 
 def test_load_rtk_table_reads_two_row_header_and_frames(tmp_path):
@@ -64,7 +66,7 @@ def test_du_xyz_takes_nearest_point(tmp_path):
     gps = {1: (40.001, 94.0, 1205.0),          # 正落在 p1
            2: (40.002 + 0.0002, 94.0, 1212.0)}  # 略过 p2，仍应选 p2（最近）
 
-    xyz = rp.du_xyz_from_rtk(_yaml_dict(gps), csv_path)
+    xyz = rp.du_xyz_from_gps(gps, csv_path)
 
     assert xyz[1] == (10.0, 11.0, 12.0)
     assert xyz[2] == (20.0, 21.0, 22.0)
@@ -75,30 +77,30 @@ def test_du_xyz_allows_many_dus_on_one_point(tmp_path):
     csv_path = _write_csv(tmp_path / "rtk.csv")
     gps = {7: (40.001, 94.0, 1205.0), 8: (40.00101, 94.00001, 1205.0)}
 
-    xyz = rp.du_xyz_from_rtk(_yaml_dict(gps), csv_path)
+    xyz = rp.du_xyz_from_gps(gps, csv_path)
 
     assert xyz[7] == xyz[8] == (10.0, 11.0, 12.0)
 
 
 def test_du_xyz_far_away_still_uses_nearest(tmp_path):
     csv_path = _write_csv(tmp_path / "rtk.csv")
-    xyz = rp.du_xyz_from_rtk(_yaml_dict({9: (41.0, 95.0, 1000.0)}), csv_path)
+    xyz = rp.du_xyz_from_gps({9: (41.0, 95.0, 1000.0)}, csv_path)
     assert set(xyz) == {9}                       # 不剔除远距离匹配
 
 
 def test_du_xyz_frame_selection_changes_coordinates(tmp_path):
     csv_path = _write_csv(tmp_path / "rtk.csv")
-    xyz = rp.du_xyz_from_rtk(_yaml_dict({1: (40.001, 94.0, 1205.0)}), csv_path,
-                             frame="unit_one")
+    xyz = rp.du_xyz_from_gps({1: (40.001, 94.0, 1205.0)}, csv_path,
+                              frame="unit_one")
     assert xyz[1] == (110.0, 111.0, 112.0)
 
     with pytest.raises(ValueError, match="frame"):
-        rp.du_xyz_from_rtk(_yaml_dict({1: (40.001, 94.0, 1205.0)}), csv_path, frame="bogus")
+        rp.du_xyz_from_gps({1: (40.001, 94.0, 1205.0)}, csv_path, frame="bogus")
 
 
 def test_yaml_without_du_gps_raises(tmp_path):
     with pytest.raises(ValueError, match="du_gps"):
-        rp.du_xyz_from_rtk({"1": {"event_number": 1}}, _write_csv(tmp_path / "rtk.csv"))
+        rp.position_yaml({"1": {"event_number": 1}}, csv_path=_write_csv(tmp_path / "rtk.csv"))
 
 
 def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
@@ -108,7 +110,8 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
     src.write_text(
         "'1':\n"
         "  du_id: ['1', '2']\n"
-        "  du_gps: {'1': [40.001, 94.0, 1205.0], '2': [40.002, 94.0, 1210.0]}\n"
+        "  du_gps: {'1': {lat: 40.001, lon: 94.0, alt: 1205.0}, "
+        "'2': {lat: 40.002, lon: 94.0, alt: 1210.0}}\n"
         "  time: {'1': 10, '2': 20}\n"
         "'2':\n"
         "  du_id: ['2']\n"
@@ -117,39 +120,73 @@ def test_write_position_yaml_adds_du_xyz_per_event(tmp_path):
         encoding="utf-8",
     )
 
-    out = rp.write_position_yaml(str(src), str(tmp_path / "x_position.yaml"), csv_path)
+    _, out = rp.position_yaml(str(src), str(tmp_path / "x_position.yaml"), csv_path)
     data = yaml.safe_load(open(out))
 
-    # 已按 DU7_ROTATION (-y, x) 转到主链约定: (10,11,12) -> (-11, 10, 12)
-    assert data["1"]["du_xyz"] == {"1": [-11.0, 10.0, 12.0], "2": [-21.0, 20.0, 22.0]}
-    assert data["2"]["du_xyz"] == {"2": [-21.0, 20.0, 22.0]}     # 只保留该事件的 DU
+    # 数值原样取自 CSV 记录, 不旋转
+    assert data["1"]["du_xyz"] == {
+        "1": {"x": 10.0, "y": 11.0, "z": 12.0},
+        "2": {"x": 20.0, "y": 21.0, "z": 22.0},
+    }
+    assert data["2"]["du_xyz"] == {"2": {"x": 20.0, "y": 21.0, "z": 22.0}}   # 只保留该事件的 DU
     assert data["1"]["time"] == {"1": 10, "2": 20}               # 原字段不动
+
+
+def test_crosswalk_keys_records_by_du_id(tmp_path):
+    """布局表里有该 DU 时, 用它(x, -y)定位到的 CSV 记录 —— 而不是 GPS 最近邻。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    # DU 1 的真实位置是 (10, -11): GPS 故意写偏, 只要走 GPS 就会落到 p2
+    src = _yaml_dict({1: (40.002, 94.0, 1210.0)})
+    layout = tmp_path / "layout.txt"
+    layout.write_text("1 10.0 -11.0 12.0\n2 900.0 900.0 0.0\n", encoding="utf-8")
+
+    data, _ = rp.position_yaml(src, csv_path=csv_path, du_layout=str(layout))
+    assert data["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}   # p1: 布局表命中
+
+    data, _ = rp.position_yaml(src, csv_path=csv_path)        # 默认布局表不含 DU 1
+    assert data["1"]["du_xyz"] == {"1": {"x": 20.0, "y": 21.0, "z": 22.0}}
+
+
+def test_position_payload_returns_new_payload_and_keeps_input(tmp_path):
+    """外层: payload 进 / payload 出; 入参不被修改, 键集合跟随 du_id。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    payload = {"du_id": ["1", "2", "99"], "time": {"1": 1, "2": 2, "99": 3},
+               "du_gps": {"1": [40.001, 94.0, 1205.0], "2": [40.002, 94.0, 1210.0]}}
+
+    out = rp.position_payload(payload, csv_path=csv_path)
+
+    assert out is not payload and "du_xyz" not in payload
+    assert out["du_xyz"] == {
+        "1": {"x": 10.0, "y": 11.0, "z": 12.0},
+        "2": {"x": 20.0, "y": 21.0, "z": 22.0},
+    }   # 99 没有 GPS
+    assert out["time"] is payload["time"]          # 其它字段原样带过去
+
+
+def test_crosswalk_rejects_layout_point_beyond_tolerance(tmp_path):
+    """布局点偏离 CSV 记录 >_CROSSWALK_TOL_M 时不跨接, 回落 GPS 最近邻。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    layout = tmp_path / "layout.txt"
+    layout.write_text("1 16.0 -11.0 12.0\n", encoding="utf-8")   # 距 p1 (10,11) 6 m
+
+    data, _ = rp.position_yaml(_yaml_dict({1: (40.002, 94.0, 1210.0)}),
+                               csv_path=csv_path, du_layout=str(layout))
+
+    assert data["1"]["du_xyz"] == {"1": {"x": 20.0, "y": 21.0, "z": 22.0}}       # GPS 指向 p2
+
+
+def test_legacy_list_shaped_du_gps_is_still_parsed(tmp_path):
+    """旧 YAML 的 ``{du: [lat, lon, alt]}`` 仍要能解析(磁盘上已有这类文件)。"""
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    payload = {"1": {"du_id": ["1"], "du_gps": {"1": [40.001, 94.0, 1205.0]}}}
+
+    data, _ = rp.position_yaml(payload, csv_path=csv_path)
+
+    assert data["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}
 
 
 def test_position_yaml_path_suffix():
     assert rp.position_yaml_path("a/Trigger_x.yaml") == "a/Trigger_x_position.yaml"
-
-
-def test_calibration_preserves_scalar_time_values(tmp_path):
-    """apply_calibration 必须保持 {du: t} 的标量形状（写成 [t] 会让匹配阶段 TypeError）。"""
-    from datetime import datetime, timezone
-
-    import time_position_offset as tpo
-
-    gps = int(datetime(2026, 7, 24, 13, 10, tzinfo=timezone.utc).timestamp())
-    src = tmp_path / "ev.yaml"
-    yaml.dump({"1": {"gps_time": gps, "du_id": ["103"],
-                     "time": {"103": 1000}}}, open(src, "w"))
-    det_pos = tmp_path / "pos.txt"
-    det_pos.write_text("103 0.0 0.0 0.0\n")
-
-    out_yaml, _out_pos, _stats = tpo.apply_calibration(
-        str(src), str(det_pos), tpo.DEFAULT_OFFSET_CSV)
-    payload = yaml.safe_load(open(out_yaml))
-
-    value = payload["1"]["time"]["103"]
-    assert isinstance(value, int), f"标量被写成 {type(value).__name__}"
-    assert value != 1000          # 该窗口对 DU 103 有 -11.3 ns 偏移
 
 
 def test_main_derives_layout_table_from_position_yaml(tmp_path):
@@ -174,3 +211,14 @@ def test_main_derives_layout_table_from_position_yaml(tmp_path):
     plain = tmp_path / "plain.yaml"
     yaml.dump({"1": {"du_id": ["103"]}}, open(plain, "w"))
     assert M._det_pos_table_from_yaml(str(plain)) is None
+
+
+def test_readers_accept_path_objects(tmp_path):
+    csv_path = _write_csv(tmp_path / "rtk.csv")
+    src = tmp_path / "x.yaml"
+    yaml.dump({"1": {"du_id": ["1"], "du_gps": {"1": [40.001, 94.0, 1205.0]}}}, open(src, "w"))
+
+    data, _ = rp.position_yaml(src, csv_path=csv_path)   # Path 输入
+    assert data["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}
+    _, out = rp.position_yaml(src, tmp_path / "x_position.yaml", csv_path)     # Path 输出
+    assert yaml.safe_load(open(out))["1"]["du_xyz"] == {"1": {"x": 10.0, "y": 11.0, "z": 12.0}}

@@ -160,7 +160,7 @@ def build_event_payload(
 ) -> EventPayload:
     """Build one event payload in the YAML output schema.
 
-    ``du_gps`` (``{du_id: [lat, lon, alt]}``) is written as an extra key only
+    ``du_gps`` (``{du_id: {lat, lon, alt}}``) is written as an extra key only
     when the input carries it, so older consumers see an unchanged schema.
     """
     time, list_du_id = build_time_map_and_du_ids(du_ids, du_nanoseconds)
