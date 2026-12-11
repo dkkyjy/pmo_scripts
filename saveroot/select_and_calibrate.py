@@ -65,6 +65,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional fallback *_position.yaml if du_xyz is not yet in --yaml.",
     )
+    parser.add_argument(
+        "--cal-version",
+        default="X",
+        help="Calibration version placeholder/value recorded in trun.data_generator_version.",
+    )
+    parser.add_argument(
+        "--sel-version",
+        default="X",
+        help="Selection version placeholder/value recorded in trun.data_generator_version.",
+    )
     return parser.parse_args()
 
 
@@ -270,7 +280,11 @@ def filter_event_tree(
                     raise KeyError(
                         f"Missing du_xyz for DU {du} in event {ev['key']} (pass du_xyz in YAML or --position-yaml)"
                     )
-                x, y, z = du_xyz_map[du]
+                xyz_entry = du_xyz_map[du]
+                if isinstance(xyz_entry, dict):
+                    x, y, z = xyz_entry["x"], xyz_entry["y"], xyz_entry["z"]
+                else:
+                    x, y, z = xyz_entry
                 px.push_back(float(x))
                 py.push_back(float(y))
                 pz.push_back(float(z))
@@ -282,6 +296,44 @@ def filter_event_tree(
     out_file.cd()
     out_tree.Write("", ROOT.TObject.kOverwrite)
     return written
+
+
+def copy_trun_with_version(
+    in_file: ROOT.TFile,
+    out_file: ROOT.TFile,
+    cal_version: str,
+    sel_version: str,
+) -> None:
+    """Copy ``trun`` and append calibration/selection info to generator metadata."""
+    trun = in_file.Get("trun")
+    if not trun:
+        return
+
+    trun.GetEntry(0)
+    orig_gen = str(trun.data_generator) if trun.GetBranch("data_generator") else ""
+    orig_ver = str(trun.data_generator_version) if trun.GetBranch("data_generator_version") else ""
+
+    new_gen = f"{orig_gen} + calibration + selection" if orig_gen else "calibration + selection"
+    ver_note = f"calibration ({cal_version}) and selection ({sel_version})"
+    new_ver = f"{orig_ver}; {ver_note}" if orig_ver else ver_note
+
+    if trun.GetBranch("data_generator"):
+        trun.SetBranchStatus("data_generator", 0)
+    if trun.GetBranch("data_generator_version"):
+        trun.SetBranchStatus("data_generator_version", 0)
+
+    out_file.cd()
+    trun_out = trun.CloneTree(0)
+    gen_buf = ROOT.std.string(new_gen)
+    ver_buf = ROOT.std.string(new_ver)
+    trun_out.Branch("data_generator", gen_buf)
+    trun_out.Branch("data_generator_version", ver_buf)
+
+    for i in range(int(trun.GetEntries())):
+        trun.GetEntry(i)
+        trun_out.Fill()
+
+    trun_out.Write("", ROOT.TObject.kOverwrite)
 
 
 def main() -> None:
@@ -305,11 +357,12 @@ def main() -> None:
         raise OSError(f"Failed to create output ROOT file: {out_root_path}")
 
     try:
-        trun = in_file.Get("trun")
-        if trun:
-            out_file.cd()
-            trun_out = trun.CloneTree(-1)
-            trun_out.Write("", ROOT.TObject.kOverwrite)
+        copy_trun_with_version(
+            in_file=in_file,
+            out_file=out_file,
+            cal_version=args.cal_version,
+            sel_version=args.sel_version,
+        )
 
         for tree_name in EVENT_TREES:
             in_tree = in_file.Get(tree_name)
