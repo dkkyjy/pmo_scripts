@@ -1,8 +1,9 @@
 """
 标定表的时间窗查询（不再参与 main.py 的任何标定）。
 
-读取 calibration/jul24_locked_xyz_additive_utc.csv（时间窗 + 每 DU 的
-加性时间偏移 ns 与位置偏移 m），提供 ``load_offset_windows`` / ``select_window``。
+读取 calibration/jul24_locked_xyz_additive_utc.csv 或 calibration/time_offset_by_day/
+下的按日标定表（时间窗 + 每 DU 的加性时间偏移 ns 与位置偏移 m），提供
+``load_offset_windows`` / ``load_window_intervals`` / ``select_window``。
 
 使用方：
   1) calibration/time_calibration.py —— loop.py 的时间标定步骤（按事例 datetime 选窗）；
@@ -23,6 +24,12 @@ EPOCH = datetime(1970, 1, 1)
 DEFAULT_OFFSET_CSV = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "calibration", "jul24_locked_xyz_additive_utc.csv",
+)
+
+#: 按日标定表目录 (time_offset_YYYYMMDD_*.csv); 时间标定按事例时刻挑最近的一份。
+DEFAULT_OFFSET_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "calibration", "time_offset_by_day",
 )
 
 
@@ -53,6 +60,19 @@ def load_offset_windows(csv_path=DEFAULT_OFFSET_CSV):
                 float(row["z_offset_m"]),
             )
     return sorted(((s, e, d) for (s, e), d in windows.items()), key=lambda w: w[0])
+
+
+def load_window_intervals(csv_path):
+    """只读 CSV 的 (window_start_utc, window_end_utc) 去重排序列表, 不建逐 DU 字典。
+
+    供按日标定表选"时间上最近的文件"用: 比 ``load_offset_windows`` 轻得多。
+    """
+    pairs = set()
+    with open(csv_path, newline="") as f:
+        for row in csv.DictReader(f):
+            pairs.add((row["window_start_utc"].strip(), row["window_end_utc"].strip()))
+    # 每 DU 一行, 同一窗口重复几十次: 先去重再解析时间, 快一个量级。
+    return sorted({(_parse_utc(s), _parse_utc(e)) for s, e in pairs})
 
 
 def select_window(event_utc_unix, windows):

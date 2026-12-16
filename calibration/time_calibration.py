@@ -1,8 +1,14 @@
-"""Calibrate per-DU trigger times from the calibration CSV, using each event's ``datetime`` (UTC)."""
+"""Calibrate per-DU trigger times from the calibration CSVs, using each event's ``datetime`` (UTC).
+
+默认从 ``calibration/time_offset_by_day/time_offset_YYYYMMDD_*.csv`` 里, 按事例
+``datetime`` 挑选时间上最接近的一份日表作为标定文件 (见 :func:`select_offset_csv`),
+再在该文件的窗口里取最近窗口; 也可以显式传单个 CSV (旧行为 / 测试用)。
+"""
 
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import sys
 from datetime import datetime, timezone
@@ -16,9 +22,10 @@ if _REPO_ROOT not in sys.path:
 
 from logger_config import logger  # noqa: E402
 from time_position_offset import (  # noqa: E402
-    DEFAULT_OFFSET_CSV,
+    DEFAULT_OFFSET_DIR,
     EPOCH,
     load_offset_windows,
+    load_window_intervals,
     select_window,
 )
 
@@ -27,6 +34,66 @@ _Dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 _DATETIME_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
                      "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S")
+
+_OFFSET_CSV_GLOB = "time_offset_*.csv"
+
+# 每个文件的区间直接存成 select_window 能吃的 (start, end, None) 三元组
+_INTERVAL_CACHE: Dict[Tuple[str, int], List[Tuple[float, float, None]]] = {}
+_WINDOW_CACHE: Dict[Tuple[str, int], List[Tuple[float, float, Dict[int, Tuple[float, float, float, float]]]]] = {}
+
+
+def _stat_key(path: str) -> Tuple[str, int]:
+    path = os.path.abspath(path)
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime = -1
+    return path, mtime
+
+
+def _offset_intervals(path: str) -> List[Tuple[float, float, None]]:
+    key = _stat_key(path)
+    if key not in _INTERVAL_CACHE:
+        _INTERVAL_CACHE[key] = [(float(s), float(e), None) for s, e in load_window_intervals(path)]
+    return _INTERVAL_CACHE[key]
+
+
+def _offset_windows(path: str):
+    key = _stat_key(path)
+    if key not in _WINDOW_CACHE:
+        _WINDOW_CACHE[key] = load_offset_windows(path)
+    return _WINDOW_CACHE[key]
+
+
+def select_offset_csv(datetime_value: Union[str, datetime, float, int],
+                      offset_dir: str = DEFAULT_OFFSET_DIR) -> Tuple[str, List]:
+    """按事例时刻在 ``offset_dir`` 里挑时间上最接近的标定 CSV。
+
+    对目录下每份 ``time_offset_*.csv`` (忽略 ``DAILY_INDEX.csv`` 等) 取其所有
+    时间窗, 用 :func:`select_window` 的同一距离度量 (落在窗内=0, 否则到最近
+    窗起点/终点/中点) 求该文件到事例时刻的距离, 取距离最小的文件 (并列取文件名
+    靠前者)。返回 ``(csv_path, windows)``。目录为空或所有文件都没有时间窗时抛
+    ``ValueError``。
+    """
+    event_utc = _datetime_utc(datetime_value)
+    if not os.path.isdir(offset_dir):
+        raise ValueError(f"标定目录不存在: {offset_dir}")
+    paths = sorted(glob.glob(os.path.join(offset_dir, _OFFSET_CSV_GLOB)))
+    best_path: Optional[str] = None
+    best_dist = float("inf")
+    for path in paths:
+        intervals = _offset_intervals(path)
+        if not intervals:
+            continue
+        _, dist = select_window(event_utc, intervals)
+        if dist < best_dist:
+            best_dist, best_path = dist, path
+    if best_path is None:
+        raise ValueError(f"标定目录没有可用时间窗: {offset_dir}")
+    logger.debug(
+        f"时间标定选文件: {os.path.basename(best_path)} (距 {best_dist:.0f} s)"
+    )
+    return best_path, _offset_windows(best_path)
 
 
 def _datetime_utc(value: Union[str, datetime, float, int]) -> float:
@@ -46,11 +113,14 @@ def _datetime_utc(value: Union[str, datetime, float, int]) -> float:
 
 
 def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: dict,
-                   windows: Sequence) -> Dict[str, int]:
+                   windows: Optional[Sequence] = None,
+                   offset_dir: str = DEFAULT_OFFSET_DIR) -> Dict[str, int]:
     """标定一个事例的 ``time = {du_id: ns}``, 返回新字典(键顺序保持, 键为 str、值为整数 ns)。
 
-    ``windows`` 是 :func:`time_position_offset.load_offset_windows` 的结果, 空表抛
-    ``ValueError``; 窗口里没有的 DU 原样透传, 事例时间不在任何窗口内时取最近窗口并告警。
+    ``windows`` 是 :func:`time_position_offset.load_offset_windows` 的结果; 为
+    ``None`` 时用 :func:`select_offset_csv` 按 ``datetime_value`` 在 ``offset_dir``
+    里挑时间最近的日表。空表抛 ``ValueError``; 窗口里没有的 DU 原样透传,
+    事例时间不在任何窗口内时取最近窗口并告警。
     """
     if not isinstance(time_map, dict) or not time_map:
         return {}
@@ -66,6 +136,8 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
         except (TypeError, ValueError):
             raise ValueError(f"time[{du}] 不是数值: {raw!r}") from None
 
+    if windows is None:
+        _, windows = select_offset_csv(datetime_value, offset_dir)
     if not windows:
         raise ValueError("标定表没有可用时间窗")
 
@@ -99,9 +171,11 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
     return out
 
 
-def calibrate_payload(payload: dict, windows: Sequence) -> dict:
+def calibrate_payload(payload: dict, windows: Optional[Sequence] = None,
+                      offset_dir: str = DEFAULT_OFFSET_DIR) -> dict:
     """输入一个事例的完整 payload, 返回**标定后的新 payload**(入参不被修改)。
 
+    ``windows`` 为 ``None`` 时按该事例 ``datetime`` 从 ``offset_dir`` 挑最近的日表。
     ``time`` 不存在时只做浅拷贝; 非 dict 的 ``time`` 原样保留, 不替换成空字典。
     """
     if not isinstance(payload, dict):
@@ -113,14 +187,17 @@ def calibrate_payload(payload: dict, windows: Sequence) -> dict:
     result = dict(payload)
     time_map = payload.get("time")
     if isinstance(time_map, dict) and time_map:
-        result["time"] = calibrate_time(datetime_value, time_map, windows)
+        result["time"] = calibrate_time(datetime_value, time_map, windows, offset_dir=offset_dir)
     return result
 
 
 def calibrate_yaml_times(source, output: Optional[str] = None,
-                         offset_csv: str = DEFAULT_OFFSET_CSV) -> Tuple[dict, str | None]:
+                         offset_csv: Optional[str] = None,
+                         offset_dir: str = DEFAULT_OFFSET_DIR) -> Tuple[dict, str | None]:
     """对整份 matching YAML 逐事例调 :func:`calibrate_payload`。
 
+    ``offset_csv`` 给了就用这一份固定表 (旧行为); 否则每个事例按 ``datetime``
+    从 ``offset_dir`` 里选时间上最接近的日表。
     ``source`` 是 YAML 路径或已加载 dict; ``output`` 给了就写文件。
     返回 ``(data, output_path)``; 原文件其它字段原样保留。
     """
@@ -131,10 +208,10 @@ def calibrate_yaml_times(source, output: Optional[str] = None,
         data = dict(source)
     if not isinstance(data, dict):
         raise ValueError("YAML 顶层不是事件字典")
-    windows = load_offset_windows(offset_csv)
+    fixed_windows = _offset_windows(offset_csv) if offset_csv else None
     for key, payload in data.items():
         if isinstance(payload, dict):
-            data[key] = calibrate_payload(payload, windows)
+            data[key] = calibrate_payload(payload, fixed_windows, offset_dir=offset_dir)
     if output is not None:
         with open(os.fspath(output), "w") as handle:
             yaml.dump(data, handle, Dumper=_Dumper)
@@ -155,11 +232,14 @@ def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="按事例 datetime 标定逐天线触发时间")
     parser.add_argument("yaml", help="matching YAML (每个事例需带 datetime)")
     parser.add_argument("--output", default=None, help="写出标定后的 YAML(不给则只校验)")
-    parser.add_argument("--csv", default=DEFAULT_OFFSET_CSV, help="标定 CSV")
+    parser.add_argument("--csv", default=None,
+                        help="固定用这一份标定 CSV(不给则按事例从 --offset-dir 选最近的日表)")
+    parser.add_argument("--offset-dir", default=DEFAULT_OFFSET_DIR,
+                        help="按日标定表目录 (默认 calibration/time_offset_by_day)")
     args = parser.parse_args(argv)
 
     try:
-        _, path = calibrate_yaml_times(args.yaml, args.output, args.csv)
+        _, path = calibrate_yaml_times(args.yaml, args.output, args.csv, args.offset_dir)
     except (ValueError, OSError) as exc:
         logger.error(f"{args.yaml}: {exc}")
         return 2

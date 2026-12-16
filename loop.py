@@ -613,8 +613,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--offset-csv",
         default=None,
-        help="calibration CSV for the time-calibration step "
-             "(default: DEFAULT_OFFSET_CSV of calibration/time_calibration.py)",
+        help="fixed calibration CSV for the time-calibration step "
+             "(default: for each event pick the closest daily CSV under "
+             "calibration/time_offset_by_day)",
     )
     ap.add_argument(
         "--skip-time-calibration",
