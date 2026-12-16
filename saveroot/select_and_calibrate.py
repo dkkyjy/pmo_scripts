@@ -376,6 +376,10 @@ def main() -> None:
                 is_voltage_tree=(tree_name == "teventvoltage"),
             )
             print(f"[INFO] {tree_name}: wrote {written} selected events -> {out_root_path}")
+            # Drop the tree proxy before the next Get(): holding the previous tree
+            # (whose vectors were mutated in place) across the next Get() segfaults
+            # in PyROOT/cppyy when the second tree's du_id is read.
+            del in_tree
     finally:
         out_file.Close()
         in_file.Close()
