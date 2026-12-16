@@ -236,3 +236,108 @@ def test_duplicate_int_and_str_keys_keep_first(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     out = tc.calibrate_time("2026-07-24 10:05:00", {7: 1000, "7": 2000}, _windows(csv_path))
     assert out == {"7": 1005}          # 先出现者保留, 不静默覆盖
+
+
+# ── 按日标定表目录: 按事例日期+时间挑时间上最接近的文件 ─────────────────────────
+
+
+def _write_daily(dir_path, date, rows):
+    """写一份按日标定表 (含真实表的 gps_s 列), 返回其路径。"""
+    header = ("window_start_utc,window_end_utc,window_start_gps_s,window_end_gps_s,"
+              "DU_ID,time_offset_add_ns,x_offset_m,y_offset_m,z_offset_m")
+    path = dir_path / f"time_offset_{date}_per-window_lock-external_minAnt5_add.csv"
+    lines = []
+    for start, end, du, off in rows:
+        lines.append(f"{start},{end},0,0,{du},{off},0,0,0")
+    path.write_text(header + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_select_offset_csv_picks_nearest_day(tmp_path):
+    _write_daily(tmp_path, "20260905",
+                 [("2026-09-05 08:33:13", "2026-09-05 09:03:09", 7, 5.0)])
+    _write_daily(tmp_path, "20260906",
+                 [("2026-09-06 08:00:00", "2026-09-06 08:30:00", 7, -9.0)])
+
+    path, _ = tc.select_offset_csv("2026-09-05 08:40:00", str(tmp_path))
+    assert "20260905" in path
+    path, _ = tc.select_offset_csv("2026-09-06 08:10:00", str(tmp_path))
+    assert "20260906" in path
+
+
+def test_select_offset_csv_uses_time_not_only_date(tmp_path):
+    """跨日: 事件 09-06 00:05 离 09-05 的 23:55 窗 (10 min) 比离 09-06 的 08:00 窗近。"""
+    _write_daily(tmp_path, "20260905",
+                 [("2026-09-05 23:50:00", "2026-09-05 23:59:00", 7, 7.0)])
+    _write_daily(tmp_path, "20260906",
+                 [("2026-09-06 08:00:00", "2026-09-06 08:10:00", 7, -7.0)])
+
+    path, windows = tc.select_offset_csv("2026-09-06 00:05:00", str(tmp_path))
+    assert "20260905" in path
+    assert tc.calibrate_time("2026-09-06 00:05:00", {"7": 1000}, windows) == {"7": 1007}
+
+
+def test_select_offset_csv_ignores_index_and_empty_tables(tmp_path):
+    (tmp_path / "DAILY_INDEX.csv").write_text("date,rating\n2026-09-05,GREEN\n", encoding="utf-8")
+    empty = tmp_path / "time_offset_20260904_per-window_lock-external_minAnt5_add.csv"
+    empty.write_text(_CSV_HEADER + "\n", encoding="utf-8")
+    _write_daily(tmp_path, "20260905",
+                 [("2026-09-05 08:33:13", "2026-09-05 09:03:09", 7, 5.0)])
+
+    path, windows = tc.select_offset_csv("2026-09-05 08:40:00", str(tmp_path))
+    assert path.endswith("time_offset_20260905_per-window_lock-external_minAnt5_add.csv")
+    assert tc.calibrate_time("2026-09-05 08:40:00", {"7": 1000}, windows) == {"7": 1005}
+
+
+def test_select_offset_csv_empty_dir_raises(tmp_path):
+    with pytest.raises(ValueError, match="时间窗|目录"):
+        tc.select_offset_csv("2026-09-05 08:40:00", str(tmp_path))
+    with pytest.raises(ValueError, match="目录"):
+        tc.select_offset_csv("2026-09-05 08:40:00", str(tmp_path / "missing"))
+
+
+def test_calibrate_yaml_times_auto_selects_per_event(tmp_path):
+    cal_dir = tmp_path / "daily"
+    cal_dir.mkdir()
+    _write_daily(cal_dir, "20260905",
+                 [("2026-09-05 08:33:13", "2026-09-05 09:03:09", 7, 5.0)])
+    _write_daily(cal_dir, "20260906",
+                 [("2026-09-06 08:00:00", "2026-09-06 08:30:00", 7, -9.0)])
+    src = tmp_path / "ev.yaml"
+    yaml.dump({
+        "1": {"datetime": "2026-09-05T08:40:00", "time": {"7": 1000}},
+        "2": {"datetime": "2026-09-06T08:10:00", "time": {"7": 1000}},
+    }, open(src, "w"))
+
+    data, _ = tc.calibrate_yaml_times(str(src), None, offset_dir=str(cal_dir))
+
+    assert data["1"]["time"] == {"7": 1005}
+    assert data["2"]["time"] == {"7": 991}
+
+
+def test_calibrate_yaml_times_explicit_csv_overrides_dir(tmp_path):
+    cal_dir = tmp_path / "daily"
+    cal_dir.mkdir()
+    _write_daily(cal_dir, "20260905",
+                 [("2026-09-05 23:59:00", "2026-09-05 23:59:59", 7, 5.0)])
+    fixed = _write_daily(cal_dir, "20260906",
+                         [("2026-09-06 08:00:00", "2026-09-06 08:30:00", 7, -9.0)])
+    src = tmp_path / "ev.yaml"
+    yaml.dump({"1": {"datetime": "2026-09-05T08:40:00", "time": {"7": 1000}}}, open(src, "w"))
+
+    data, _ = tc.calibrate_yaml_times(str(src), None, str(fixed), offset_dir=str(cal_dir))
+
+    assert data["1"]["time"] == {"7": 991}          # 显式 CSV 优先, 不按目录选
+
+
+def test_cli_offset_dir(tmp_path):
+    cal_dir = tmp_path / "daily"
+    cal_dir.mkdir()
+    _write_daily(cal_dir, "20260905",
+                 [("2026-09-05 08:33:13", "2026-09-05 09:03:09", 7, 5.0)])
+    src = tmp_path / "ev.yaml"
+    yaml.dump({"1": {"datetime": "2026-09-05T08:40:00", "time": {"7": 1000}}}, open(src, "w"))
+    out = tmp_path / "ev_toffset.yaml"
+
+    assert tc.main([str(src), "--output", str(out), "--offset-dir", str(cal_dir)]) == 0
+    assert yaml.safe_load(open(out))["1"]["time"] == {"7": 1005}
