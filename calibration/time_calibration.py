@@ -3,6 +3,10 @@
 默认从 ``calibration/time_offset_by_day/time_offset_YYYYMMDD_*.csv`` 里, 按事例
 ``datetime`` 挑选时间上最接近的一份日表作为标定文件 (见 :func:`select_offset_csv`),
 再在该文件的窗口里取最近窗口; 也可以显式传单个 CSV (旧行为 / 测试用)。
+
+``calibrate_time_with_offset`` 同时返回标定后的 ``time`` 与逐 DU 实际施加的
+``toffset`` (float ns, 窗口表里没有的 DU 为 ``None``); ``calibrate_payload`` 把两者
+都写进事例字典 (``time`` 与 ``toffset`` 键集一致; ``time`` 缺失/为空时不写 toffset)。
 """
 
 from __future__ import annotations
@@ -112,18 +116,20 @@ def _datetime_utc(value: Union[str, datetime, float, int]) -> float:
     raise ValueError(f"无法解析 datetime: {text!r}")
 
 
-def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: dict,
-                   windows: Optional[Sequence] = None,
-                   offset_dir: str = DEFAULT_OFFSET_DIR) -> Dict[str, int]:
-    """标定一个事例的 ``time = {du_id: ns}``, 返回新字典(键顺序保持, 键为 str、值为整数 ns)。
+def calibrate_time_with_offset(
+    datetime_value: Union[str, datetime, float, int],
+    time_map: dict,
+    windows: Optional[Sequence] = None,
+    offset_dir: str = DEFAULT_OFFSET_DIR,
+) -> Tuple[Dict[str, int], Dict[str, Optional[float]]]:
+    """标定一个事例的 ``time = {du_id: ns}``, 返回 ``(新 time, toffset)``。
 
-    ``windows`` 是 :func:`time_position_offset.load_offset_windows` 的结果; 为
-    ``None`` 时用 :func:`select_offset_csv` 按 ``datetime_value`` 在 ``offset_dir``
-    里挑时间最近的日表。空表抛 ``ValueError``; 窗口里没有的 DU 原样透传,
-    事例时间不在任何窗口内时取最近窗口并告警。
+    ``time`` 键顺序保持、键为 str、值为整数 ns; ``toffset`` 与 ``time`` 键集一致,
+    值是窗口表里该 DU 的 ``time_offset_add_ns`` (float), 窗口里没有该 DU 时为 ``None``。
+    ``windows`` 为 ``None`` 时按 ``datetime_value`` 从 ``offset_dir`` 选最近日表。
     """
     if not isinstance(time_map, dict) or not time_map:
-        return {}
+        return {}, {}
     ids = list(time_map.keys())
     ns_in = []
     for du, raw in time_map.items():
@@ -144,10 +150,12 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
     index, distance_s = select_window(_datetime_utc(datetime_value), windows)
     if index < 0:
         logger.warning("事例时间无法选窗(NaN?), 时间偏移未施加")
-        return {str(du): int(round(v)) for du, v in zip(ids, ns_in)}
+        out = {str(du): int(round(v)) for du, v in zip(ids, ns_in)}
+        return out, {key: None for key in out}
 
     offsets = windows[index][2]
     out: Dict[str, int] = {}
+    toffset: Dict[str, Optional[float]] = {}
     missing = 0
     for raw_id, value in zip(ids, ns_in):
         key = str(raw_id)
@@ -161,13 +169,27 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
         if offset is None:
             missing += 1
             out[key] = int(round(value))
+            toffset[key] = None
             continue
         out[key] = int(round(value + offset[0]))
+        toffset[key] = float(offset[0])
 
     if distance_s > 0.0:
         logger.warning(f"事例时间不在任何标定窗口内, 取最近窗口(距 {distance_s:.0f} s)")
     if missing:
         logger.debug(f"{missing} 个 DU 不在标定窗口里, 时间未修正")
+    return out, toffset
+
+
+def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: dict,
+                   windows: Optional[Sequence] = None,
+                   offset_dir: str = DEFAULT_OFFSET_DIR) -> Dict[str, int]:
+    """标定一个事例的 ``time = {du_id: ns}``, 返回新字典(键顺序保持, 键为 str、值为整数 ns)。
+
+    兼容接口: 只返回标定后 time; 需要同时拿到施加的偏移时用
+    :func:`calibrate_time_with_offset`。
+    """
+    out, _ = calibrate_time_with_offset(datetime_value, time_map, windows, offset_dir=offset_dir)
     return out
 
 
@@ -176,7 +198,8 @@ def calibrate_payload(payload: dict, windows: Optional[Sequence] = None,
     """输入一个事例的完整 payload, 返回**标定后的新 payload**(入参不被修改)。
 
     ``windows`` 为 ``None`` 时按该事例 ``datetime`` 从 ``offset_dir`` 挑最近的日表。
-    ``time`` 不存在时只做浅拷贝; 非 dict 的 ``time`` 原样保留, 不替换成空字典。
+    同时写入 ``time`` (标定后 ns) 与 ``toffset`` (施加的偏移 ns, 逐 DU);
+    ``time`` 不存在或为空时只做浅拷贝, 不写 ``toffset``; 非 dict 的 ``time`` 原样保留。
     """
     if not isinstance(payload, dict):
         raise ValueError("payload 必须是事例 dict")
@@ -187,7 +210,11 @@ def calibrate_payload(payload: dict, windows: Optional[Sequence] = None,
     result = dict(payload)
     time_map = payload.get("time")
     if isinstance(time_map, dict) and time_map:
-        result["time"] = calibrate_time(datetime_value, time_map, windows, offset_dir=offset_dir)
+        new_time, toffset = calibrate_time_with_offset(
+            datetime_value, time_map, windows, offset_dir=offset_dir
+        )
+        result["time"] = new_time
+        result["toffset"] = toffset
     return result
 
 
@@ -199,7 +226,8 @@ def calibrate_yaml_times(source, output: Optional[str] = None,
     ``offset_csv`` 给了就用这一份固定表 (旧行为); 否则每个事例按 ``datetime``
     从 ``offset_dir`` 里选时间上最接近的日表。
     ``source`` 是 YAML 路径或已加载 dict; ``output`` 给了就写文件。
-    返回 ``(data, output_path)``; 原文件其它字段原样保留。
+    返回 ``(data, output_path)``; 原文件其它字段原样保留, 每个带 ``time`` 的事例
+    同时写入 ``toffset``。
     """
     if isinstance(source, (str, os.PathLike)):
         with open(os.fspath(source)) as handle:
