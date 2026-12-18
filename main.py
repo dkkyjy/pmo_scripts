@@ -18,6 +18,14 @@ _Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _Dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 
+#: Extra per-event fields from the reader/calibration YAML carried through every
+#: stage cache (matched/fingerprint/PWM/SWM) so downstream consumers still see them.
+_CARRIED_FIELDS = (
+    "truth", "efield_config", "du_gps", "du_xyz",
+    "status_X", "status_Y", "status_Z", "toffset",
+)
+
+
 def _load_event_metadata_map(source):
     """Project per-event metadata from a matching YAML (path or parsed payload)."""
     data = _read_yaml_dict(source)
@@ -38,11 +46,9 @@ def _load_event_metadata_map(source):
             "gps_time": payload.get("gps_time", None),
             "file": payload.get("file", None),
             "index": payload.get("index", None),
-            "truth": payload.get("truth", None),
-            "efield_config": payload.get("efield_config", None),
-            "du_gps": payload.get("du_gps", None),
-            "du_xyz": payload.get("du_xyz", None),
         }
+        for field in _CARRIED_FIELDS:
+            metadata[key][field] = payload.get(field, None)
     return metadata
 
 
@@ -535,7 +541,7 @@ def run_matching_stage(
             }
             # 仿真真值/配置与原始布局必须穿过每个阶段缓存: truth 决定重跑时的布局判定,
             # du_gps/du_xyz 让下游(含再次 main.py)仍能看到读者写出的原始信息
-            for carried in ("truth", "efield_config", "du_gps", "du_xyz"):
+            for carried in _CARRIED_FIELDS:
                 if meta.get(carried) is not None:
                     results[key][carried] = meta[carried]
             if with_signal:
@@ -670,7 +676,7 @@ def run_pwm_stage(
         }
         if with_signal:
             results[key]["signal"] = state["signals"][key]
-        for carried in ("du_gps", "du_xyz", "truth", "efield_config"):
+        for carried in _CARRIED_FIELDS:
             value = (metadata.get(key) or {}).get(carried)
             if value is not None:
                 results[key][carried] = value
@@ -766,7 +772,7 @@ def run_swm_stage(
         }
         if with_signal:
             results[key]["signal"] = state["signals"][key]
-        for carried in ("du_gps", "du_xyz", "truth", "efield_config"):
+        for carried in _CARRIED_FIELDS:
             value = (metadata.get(key) or {}).get(carried)
             if value is not None:
                 results[key][carried] = value
