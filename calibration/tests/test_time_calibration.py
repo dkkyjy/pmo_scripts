@@ -102,6 +102,7 @@ def test_calibrate_payload_returns_new_payload(tmp_path):
     out = tc.calibrate_payload(payload, _windows(csv_path))
 
     assert out["time"] == {"7": 1005, "8": round(2000 - 3.6)}
+    assert out["toffset"] == {"7": 5.2, "8": -3.6}
     assert out["event_number"] == 42 and out["du_id"] == ["7", "8"]
     assert out["du_gps"] == {"7": [40.0, 94.0, 1200.0]}
     assert out is not payload
@@ -109,12 +110,14 @@ def test_calibrate_payload_returns_new_payload(tmp_path):
 
 
 def test_calibrate_payload_equals_calibrate_time_on_unpacked_fields(tmp_path):
-    """两层的契约：payload 层 == 解包后调 time 层再装回。"""
+    """两层的契约：payload 层 == 解包后调 time 层再装回 (time + toffset)。"""
     csv_path = _write_csv(tmp_path / "offsets.csv")
     payload = {"datetime": "2026-07-24 10:05:00", "time": {"7": 1000, "8": 2000}}
 
     expected = dict(payload)
-    expected["time"] = tc.calibrate_time(payload["datetime"], payload["time"], _windows(csv_path))
+    expected["time"], expected["toffset"] = tc.calibrate_time_with_offset(
+        payload["datetime"], payload["time"], _windows(csv_path)
+    )
 
     assert tc.calibrate_payload(payload, _windows(csv_path)) == expected
 
@@ -145,6 +148,7 @@ def test_calibrate_yaml_times_writes_file_and_keeps_fields(tmp_path):
     assert path == str(out)
     written = yaml.safe_load(open(out))
     assert written["1"]["time"] == {"7": 1005}
+    assert written["1"]["toffset"] == {"7": 5.2}
     assert written["1"]["note"] == "keep" and written["1"]["gps_time"] == 1
     assert data["1"]["time"] == {"7": 1005}
 
@@ -341,3 +345,68 @@ def test_cli_offset_dir(tmp_path):
 
     assert tc.main([str(src), "--output", str(out), "--offset-dir", str(cal_dir)]) == 0
     assert yaml.safe_load(open(out))["1"]["time"] == {"7": 1005}
+
+
+# ── toffset: 与 time 一同回传并写入 YAML ────────────────────────────────────────
+
+
+def test_calibrate_time_with_offset_returns_offsets_and_time(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    windows = _windows(csv_path)
+    time_out, toffset = tc.calibrate_time_with_offset(
+        "2026-07-24 10:05:00", {"7": 1000, "8": 2000}, windows
+    )
+    assert time_out == {"7": 1005, "8": round(2000 - 3.6)}
+    assert toffset == {"7": 5.2, "8": -3.6}
+    assert list(toffset) == list(time_out)                  # 键顺序一致
+    assert tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000, "8": 2000}, windows) == time_out
+
+
+def test_toffset_null_for_du_missing_from_window(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    time_out, toffset = tc.calibrate_time_with_offset(
+        "2026-07-24 10:05:00", {"7": 1000, "99": 2000}, _windows(csv_path)
+    )
+    assert time_out == {"7": 1005, "99": 2000}
+    assert toffset == {"7": 5.2, "99": None}
+
+
+def test_toffset_uses_nearest_window_when_event_outside(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    time_out, toffset = tc.calibrate_time_with_offset(
+        "2026-07-24 09:00:00", {"7": 1000}, _windows(csv_path)
+    )
+    assert time_out == {"7": 1005}
+    assert toffset == {"7": 5.2}
+
+
+def test_no_toffset_when_time_missing_or_empty(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    windows = _windows(csv_path)
+    for payload in (
+        {"datetime": "2026-07-24T10:05:00", "du_id": ["7"]},
+        {"datetime": "2026-07-24T10:05:00", "du_id": ["7"], "time": {}},
+        {"datetime": "2026-07-24T10:05:00", "du_id": ["7"], "time": None},
+    ):
+        out = tc.calibrate_payload(payload, windows)
+        assert "toffset" not in out
+        assert "time" not in out or out["time"] in ({}, None)
+
+
+def test_yaml_auto_daily_selection_records_toffset(tmp_path):
+    cal_dir = tmp_path / "daily"
+    cal_dir.mkdir()
+    _write_daily(cal_dir, "20260905",
+                 [("2026-09-05 08:33:13", "2026-09-05 09:03:09", 7, 5.0)])
+    _write_daily(cal_dir, "20260906",
+                 [("2026-09-06 08:00:00", "2026-09-06 08:30:00", 7, -9.0)])
+    src = tmp_path / "ev.yaml"
+    yaml.dump({
+        "1": {"datetime": "2026-09-05T08:40:00", "time": {"7": 1000}},
+        "2": {"datetime": "2026-09-06T08:10:00", "time": {"7": 1000}},
+    }, open(src, "w"))
+
+    data, _ = tc.calibrate_yaml_times(str(src), None, offset_dir=str(cal_dir))
+
+    assert data["1"]["time"] == {"7": 1005} and data["1"]["toffset"] == {"7": 5.0}
+    assert data["2"]["time"] == {"7": 991} and data["2"]["toffset"] == {"7": -9.0}
