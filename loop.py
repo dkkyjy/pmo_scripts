@@ -12,8 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Tuple
 
-from calibration.rtk_positions import position_yaml_path  # noqa: E402
-from calibration.time_calibration import time_calibrated_path  # noqa: E402
+from calibration.run_calibration import calibrated_yaml_path  # noqa: E402
 from logger_config import logger
 
 try:
@@ -319,38 +318,25 @@ def matching_yaml_path(
     return str(Path(out_dir_base) / date / f"{_file_stem(file_path)}{suffix}")
 
 
-def make_position_command(
+def make_calibration_command(
     source_yaml: str,
-    csv_path: str | None = None,
-    frame: str = "new_cs",
+    skip_position: bool = False,
+    skip_time_calibration: bool = False,
+    offset_csv: str | None = None,
 ) -> list[str]:
     cmd = [
         sys.executable,
-        "calibration/rtk_positions.py",
+        "calibration/run_calibration.py",
         source_yaml,
-        "--frame",
-        frame,
         "--output",
-        position_yaml_path(source_yaml),
+        calibrated_yaml_path(source_yaml),
     ]
-    if csv_path:
-        cmd += ["--csv", csv_path]
-    return cmd
-
-
-def make_time_calibration_command(
-    position_yaml: str,
-    csv_path: str | None = None,
-) -> list[str]:
-    cmd = [
-        sys.executable,
-        "calibration/time_calibration.py",
-        position_yaml,
-        "--output",
-        time_calibrated_path(position_yaml),
-    ]
-    if csv_path:
-        cmd += ["--csv", csv_path]
+    if skip_position:
+        cmd.append("--skip-position")
+    if skip_time_calibration:
+        cmd.append("--skip-time-calibration")
+    if offset_csv:
+        cmd += ["--offset-csv", offset_csv]
     return cmd
 
 
@@ -469,37 +455,28 @@ def process_date(task: TaskSpec) -> TaskResult:
     matching_yaml = matching_yaml_path(
         file_path, task.date, task.out_dir_base, task.with_signal, task.channel
     )
-    position_yaml = position_yaml_path(matching_yaml)
-    calibrated_yaml = time_calibrated_path(position_yaml)
+    calibrated_yaml = calibrated_yaml_path(matching_yaml)
     main_input_yaml = matching_yaml
 
     if task.reader != "trigger":
         logger.info(
             f"{task.reader} YAML already carries du_xyz and a synthetic gps_time; "
-            f"skipping rtk_positions/time_calibration for {file_path}"
+            f"skipping calibration pipeline for {file_path}"
         )
     else:
-        if task.skip_position:
-            logger.info(f"Skipping rtk_positions for {file_path} (--skip-position)")
-        else:
-            _run_stage(
-                make_position_command(matching_yaml), file_path, do_run=task.do_run, fatal=False,
-                note="; main.py will abort: the YAML then carries no du_xyz",
-            )
-            if _will_be_produced(position_yaml, task.do_run):
-                logger.info(f"main.py will use RTK coordinates from {position_yaml}")
-
-        if task.skip_time_calibration:
-            logger.info(f"Skipping time calibration for {file_path} (--skip-time-calibration)")
-        else:
-            _run_stage(
-                make_time_calibration_command(position_yaml, csv_path=task.offset_csv),
-                file_path, do_run=task.do_run, fatal=False, level="warning",
-                note="; the YAML then keeps its raw times (main.py applies no calibration)",
-            )
-            if _will_be_produced(calibrated_yaml, task.do_run):
-                main_input_yaml = calibrated_yaml
-                logger.info(f"main.py will consume the time-calibrated YAML: {calibrated_yaml}")
+        _run_stage(
+            make_calibration_command(
+                matching_yaml,
+                skip_position=task.skip_position,
+                skip_time_calibration=task.skip_time_calibration,
+                offset_csv=task.offset_csv,
+            ),
+            file_path, do_run=task.do_run, fatal=False, level="warning",
+            note="; main.py will use the uncalibrated matching YAML",
+        )
+        if _will_be_produced(calibrated_yaml, task.do_run):
+            main_input_yaml = calibrated_yaml
+            logger.info(f"main.py will consume the calibrated YAML: {calibrated_yaml}")
 
     if task.only_read:
         logger.info(f"Skipping main.py for {file_path} (only-read)")
@@ -608,25 +585,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--skip-position",
         action="store_true",
-        help="skip the rtk_positions step (du_gps -> du_xyz, <stem>_position.yaml)",
+        help="skip the RTK position step of the calibration pipeline (du_gps -> du_xyz)",
     )
     ap.add_argument(
         "--offset-csv",
         default=None,
-        help="fixed calibration CSV for the time-calibration step "
+        help="fixed time-calibration CSV for the calibration pipeline "
              "(default: for each event pick the closest daily CSV under "
              "calibration/time_offset_by_day)",
     )
     ap.add_argument(
         "--skip-time-calibration",
         action="store_true",
-        help="skip the time_calibration step (_position.yaml -> _toffset.yaml); "
+        help="skip the time-calibration step in the calibration pipeline; "
              "main.py no longer applies time offsets, so events then keep their raw times",
     )
     ap.add_argument(
         "--only-read",
         action="store_true",
-        help="run the reader and (for trigger) rtk_positions + time_calibration, "
+        help="run the reader and (for trigger) the calibration pipeline, "
              "then skip main.py and image merging",
     )
     ap.add_argument(

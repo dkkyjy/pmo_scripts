@@ -1,12 +1,14 @@
 """``loop.py`` 的命令构造、产物命名与 dry-run 副作用。
 
 ``loop.py`` 没有独立测试目录（仓库根的 ``/tests/`` 被 .gitignore 忽略），所以这些
-测试随 ``calibration/tests`` 一起跑：它们钉住的正是 loop 交给两个标定脚本的 argv。
+测试随 ``calibration/tests`` 一起跑：它们钉住的正是 loop 交给标定编排脚本与 main 的 argv。
 """
 
 from __future__ import annotations
 
 import datetime
+import os
+import sys
 
 import loop
 
@@ -55,16 +57,117 @@ def test_matching_yaml_path_adds_channel_suffix_for_every_reader(tmp_path):
         assert path == str(tmp_path / reader_date / f"{stem}_F.yaml")
 
 
-def test_stage_outputs_come_from_the_shared_helpers():
+def test_calibration_command_single_orchestrator_with_flags():
     source = "OUT/2026/08/28/Trigger_x.yaml"
-    position = loop.make_position_command(source)
-    assert position[1] == "calibration/rtk_positions.py"
-    assert _flag_value(position, "--output") == loop.position_yaml_path(source)
+    cmd = loop.make_calibration_command(source)
+    assert cmd[1] == "calibration/run_calibration.py" and cmd[2] == source
+    assert _flag_value(cmd, "--output") == "OUT/2026/08/28/Trigger_x_calibrated.yaml"
+    assert "--skip-position" not in cmd
+    assert "--skip-time-calibration" not in cmd
+    assert "--offset-csv" not in cmd
+    assert "rtk_positions.py" not in " ".join(cmd)
+    assert "time_calibration.py" not in " ".join(cmd)
 
-    position_yaml = loop.position_yaml_path(source)
-    calibration = loop.make_time_calibration_command(position_yaml)
-    assert calibration[1] == "calibration/time_calibration.py"
-    assert _flag_value(calibration, "--output") == loop.time_calibrated_path(position_yaml)
+    flagged = loop.make_calibration_command(
+        source, skip_position=True, skip_time_calibration=True, offset_csv="fixed.csv"
+    )
+    assert "--skip-position" in flagged and "--skip-time-calibration" in flagged
+    assert _flag_value(flagged, "--offset-csv") == "fixed.csv"
+    assert _flag_value(flagged, "--output").endswith("_calibrated.yaml")
+
+
+def _task(tmp_path, **overrides):
+    base = dict(
+        file_path=str(tmp_path / "Trigger_x.root"),
+        date="2026/08/28",
+        out_dir_base=str(tmp_path / "out"),
+        do_run=True,
+        skip_read=True,
+        only_read=False,
+        with_signal=False,
+        left=0,
+        right=512,
+        channel="XY",
+        skip_matching=True,
+        skip_fingerprint=True,
+        force_recompute=False,
+        reader="trigger",
+        min_detectors=5,
+        max_events=0,
+        skip_footprint=True,
+        skip_ringcut=True,
+    )
+    base.update(overrides)
+    return loop.TaskSpec(**base)
+
+
+def test_process_date_feeds_calibrated_yaml_to_main(tmp_path, monkeypatch):
+    commands = []
+    main_inputs = []
+
+    def fake_run_stage(cmd, file_path, *, do_run, fatal, level="error", note=""):
+        commands.append(cmd)
+        if os.path.basename(cmd[1]) == "run_calibration.py":
+            out = cmd[cmd.index("--output") + 1]
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            open(out, "w").write("{}\n")
+        return None
+
+    def fake_main_command(input_yaml, *args, **kwargs):
+        main_inputs.append(input_yaml)
+        return [sys.executable, "main.py", input_yaml]
+
+    monkeypatch.setattr(loop, "_run_stage", fake_run_stage)
+    monkeypatch.setattr(loop, "make_main_command", fake_main_command)
+
+    code = loop.process_date(_task(tmp_path))
+
+    assert code == (str(tmp_path / "Trigger_x.root"), 0)
+    cal_cmds = [c for c in commands if os.path.basename(c[1]) == "run_calibration.py"]
+    assert len(cal_cmds) == 1
+    assert main_inputs and main_inputs[0].endswith("Trigger_x_calibrated.yaml")
+
+
+def test_process_date_falls_back_when_calibration_produces_nothing(tmp_path, monkeypatch):
+    commands, main_inputs = [], []
+
+    def fake_run_stage(cmd, file_path, *, do_run, fatal, level="error", note=""):
+        commands.append(cmd)
+        return None                                   # 不产出 calibrated.yaml
+
+    def fake_main_command(input_yaml, *args, **kwargs):
+        main_inputs.append(input_yaml)
+        return [sys.executable, "main.py", input_yaml]
+
+    monkeypatch.setattr(loop, "_run_stage", fake_run_stage)
+    monkeypatch.setattr(loop, "make_main_command", fake_main_command)
+
+    loop.process_date(_task(tmp_path, offset_csv="fixed.csv", skip_position=True))
+
+    cal_cmd = commands[0]
+    assert os.path.basename(cal_cmd[1]) == "run_calibration.py"
+    assert "--skip-position" in cal_cmd and _flag_value(cal_cmd, "--offset-csv") == "fixed.csv"
+    assert main_inputs[0].endswith("Trigger_x.yaml") and "calibrated" not in main_inputs[0]
+
+
+def test_process_date_skips_calibration_for_sim_readers(tmp_path, monkeypatch):
+    commands, main_inputs = [], []
+
+    def fake_run_stage(cmd, file_path, *, do_run, fatal, level="error", note=""):
+        commands.append(cmd)
+        return None
+
+    def fake_main_command(input_yaml, *args, **kwargs):
+        main_inputs.append(input_yaml)
+        return [sys.executable, "main.py", input_yaml]
+
+    monkeypatch.setattr(loop, "_run_stage", fake_run_stage)
+    monkeypatch.setattr(loop, "make_main_command", fake_main_command)
+
+    loop.process_date(_task(tmp_path, reader="coreas", date="coreas"))
+
+    assert not any(os.path.basename(c[1]) == "run_calibration.py" for c in commands)
+    assert main_inputs[0].endswith("Trigger_x.yaml")
 
 
 def test_main_command_args():
