@@ -22,7 +22,7 @@ _Dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 #: stage cache (matched/fingerprint/PWM/SWM) so downstream consumers still see them.
 _CARRIED_FIELDS = (
     "truth", "efield_config", "du_gps", "du_xyz",
-    "status_X", "status_Y", "status_Z", "toffset",
+    "status_X", "status_Y", "status_Z", "toffset", "calibration",
 )
 
 

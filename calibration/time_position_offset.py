@@ -21,16 +21,12 @@ from datetime import datetime
 GPS_UTC_OFFSET = 18  # 与 find_event.utils 一致：GPS -> Unix(UTC) 秒
 EPOCH = datetime(1970, 1, 1)
 
-DEFAULT_OFFSET_CSV = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "calibration", "jul24_locked_xyz_additive_utc.csv",
-)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+DEFAULT_OFFSET_CSV = os.path.join(_HERE, "jul24_locked_xyz_additive_utc.csv")
 
 #: 按日标定表目录 (time_offset_YYYYMMDD_*.csv); 时间标定按事例时刻挑最近的一份。
-DEFAULT_OFFSET_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "calibration", "time_offset_by_day",
-)
+DEFAULT_OFFSET_DIR = os.path.join(_HERE, "time_offset_by_day")
 
 
 def _parse_utc(s):

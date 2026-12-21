@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from calibration import time_calibration as tc
-from time_position_offset import load_offset_windows
+from calibration.time_position_offset import load_offset_windows
 
 _CSV_HEADER = ("window_start_utc,window_end_utc,DU_ID,time_offset_add_ns,"
                "x_offset_m,y_offset_m,z_offset_m")
@@ -115,7 +115,7 @@ def test_calibrate_payload_equals_calibrate_time_on_unpacked_fields(tmp_path):
     payload = {"datetime": "2026-07-24 10:05:00", "time": {"7": 1000, "8": 2000}}
 
     expected = dict(payload)
-    expected["time"], expected["toffset"] = tc.calibrate_time_with_offset(
+    expected["time"], expected["toffset"], expected["calibration"] = tc.calibrate_time_with_offset(
         payload["datetime"], payload["time"], _windows(csv_path)
     )
 
@@ -155,7 +155,7 @@ def test_calibrate_yaml_times_writes_file_and_keeps_fields(tmp_path):
 
 def test_matches_the_offset_table_on_real_csv():
     """用真实标定表: 窗口与偏移必须与 load_offset_windows/select_window 一致。"""
-    import time_position_offset as tpo
+    from calibration import time_position_offset as tpo
 
     moment = datetime(2026, 7, 24, 13, 10, tzinfo=timezone.utc)
     windows = tpo.load_offset_windows(tpo.DEFAULT_OFFSET_CSV)
@@ -353,18 +353,22 @@ def test_cli_offset_dir(tmp_path):
 def test_calibrate_time_with_offset_returns_offsets_and_time(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
     windows = _windows(csv_path)
-    time_out, toffset = tc.calibrate_time_with_offset(
+    time_out, toffset, info = tc.calibrate_time_with_offset(
         "2026-07-24 10:05:00", {"7": 1000, "8": 2000}, windows
     )
     assert time_out == {"7": 1005, "8": round(2000 - 3.6)}
     assert toffset == {"7": 5.2, "8": -3.6}
     assert list(toffset) == list(time_out)                  # 键顺序一致
+    assert info["file"] is None                             # 显式 windows, 未给 source_csv
+    assert info["window_start_utc"] == "2026-07-24 10:00:00"
+    assert info["window_end_utc"] == "2026-07-24 10:10:00"
+    assert info["distance_s"] == 0.0
     assert tc.calibrate_time("2026-07-24 10:05:00", {"7": 1000, "8": 2000}, windows) == time_out
 
 
 def test_toffset_null_for_du_missing_from_window(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    time_out, toffset = tc.calibrate_time_with_offset(
+    time_out, toffset, _info = tc.calibrate_time_with_offset(
         "2026-07-24 10:05:00", {"7": 1000, "99": 2000}, _windows(csv_path)
     )
     assert time_out == {"7": 1005, "99": 2000}
@@ -373,9 +377,11 @@ def test_toffset_null_for_du_missing_from_window(tmp_path):
 
 def test_toffset_uses_nearest_window_when_event_outside(tmp_path):
     csv_path = _write_csv(tmp_path / "offsets.csv")
-    time_out, toffset = tc.calibrate_time_with_offset(
+    time_out, toffset, info = tc.calibrate_time_with_offset(
         "2026-07-24 09:00:00", {"7": 1000}, _windows(csv_path)
     )
+    assert info["window_start_utc"] == "2026-07-24 10:00:00"
+    assert info["distance_s"] == 3600.0
     assert time_out == {"7": 1005}
     assert toffset == {"7": 5.2}
 
@@ -410,3 +416,30 @@ def test_yaml_auto_daily_selection_records_toffset(tmp_path):
 
     assert data["1"]["time"] == {"7": 1005} and data["1"]["toffset"] == {"7": 5.0}
     assert data["2"]["time"] == {"7": 991} and data["2"]["toffset"] == {"7": -9.0}
+
+
+def test_calibration_info_records_selected_daily_file(tmp_path):
+    cal_dir = tmp_path / "daily"
+    cal_dir.mkdir()
+    _write_daily(cal_dir, "20260905",
+                 [("2026-09-05 08:33:13", "2026-09-05 09:03:09", 7, 5.0)])
+    src = tmp_path / "ev.yaml"
+    yaml.dump({"1": {"datetime": "2026-09-05T08:40:00", "time": {"7": 1000}}}, open(src, "w"))
+
+    data, _ = tc.calibrate_yaml_times(str(src), None, offset_dir=str(cal_dir))
+
+    cal = data["1"]["calibration"]
+    assert cal["file"].endswith("time_offset_20260905_per-window_lock-external_minAnt5_add.csv")
+    assert cal["window_start_utc"] == "2026-09-05 08:33:13"
+    assert cal["window_end_utc"] == "2026-09-05 09:03:09"
+    assert cal["distance_s"] == 0.0
+
+
+def test_calibration_info_with_explicit_csv_records_fixed_file(tmp_path):
+    csv_path = _write_csv(tmp_path / "offsets.csv")
+    src = tmp_path / "ev.yaml"
+    yaml.dump({"1": {"datetime": "2026-07-24T10:05:00", "time": {"7": 1000}}}, open(src, "w"))
+
+    data, _ = tc.calibrate_yaml_times(str(src), None, csv_path)
+
+    assert data["1"]["calibration"]["file"] == csv_path

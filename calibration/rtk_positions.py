@@ -33,7 +33,7 @@ from logger_config import logger  # noqa: E402
 
 DEFAULT_RTK_CSV = os.path.join(_HERE, "GRAND_GP65_RTK_positions_with13.csv")
 
-DEFAULT_DU_LAYOUT = os.path.join(_REPO_ROOT, "position", "_gp65_rtksort.txt")
+DEFAULT_DU_LAYOUT = os.path.join(_HERE, "_gp65_rtksort.txt")
 
 _CROSSWALK_TOL_M = 5.0
 
@@ -283,7 +283,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--csv", default=DEFAULT_RTK_CSV, help="RTK 表 (默认: 本目录的 GP65/GP13 表)")
     parser.add_argument("--frame", default=DEFAULT_FRAME, choices=sorted(FRAME_COLUMNS))
     parser.add_argument("--layout", default=DEFAULT_DU_LAYOUT,
-                        help="du_id -> xyz 布局表 (默认: position/_gp65_rtksort.txt)")
+                        help="du_id -> xyz 布局表 (默认: calibration/_gp65_rtksort.txt)")
     parser.add_argument("--output", default=None,
                         help="写成 YAML (通常给 <stem>_position.yaml); 不给则只打印表格")
     args = parser.parse_args(argv)

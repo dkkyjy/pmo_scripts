@@ -16,7 +16,7 @@ import glob
 import os
 import sys
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import yaml
 
@@ -25,7 +25,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from logger_config import logger  # noqa: E402
-from time_position_offset import (  # noqa: E402
+from calibration.time_position_offset import (  # noqa: E402
     DEFAULT_OFFSET_DIR,
     EPOCH,
     load_offset_windows,
@@ -116,20 +116,32 @@ def _datetime_utc(value: Union[str, datetime, float, int]) -> float:
     raise ValueError(f"无法解析 datetime: {text!r}")
 
 
+def _utc_iso(ts: float) -> str:
+    dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    text = dt.strftime("%Y-%m-%d %H:%M:%S")
+    if dt.microsecond:
+        text += f".{dt.microsecond:06d}".rstrip("0")
+    return text
+
+
 def calibrate_time_with_offset(
     datetime_value: Union[str, datetime, float, int],
     time_map: dict,
     windows: Optional[Sequence] = None,
     offset_dir: str = DEFAULT_OFFSET_DIR,
-) -> Tuple[Dict[str, int], Dict[str, Optional[float]]]:
-    """标定一个事例的 ``time = {du_id: ns}``, 返回 ``(新 time, toffset)``。
+    source_csv: Optional[str] = None,
+) -> Tuple[Dict[str, int], Dict[str, Optional[float]], Dict[str, Any]]:
+    """标定一个事例的 ``time = {du_id: ns}``, 返回 ``(新 time, toffset, calibration)``。
 
     ``time`` 键顺序保持、键为 str、值为整数 ns; ``toffset`` 与 ``time`` 键集一致,
     值是窗口表里该 DU 的 ``time_offset_add_ns`` (float), 窗口里没有该 DU 时为 ``None``。
-    ``windows`` 为 ``None`` 时按 ``datetime_value`` 从 ``offset_dir`` 选最近日表。
+    ``calibration`` 描述本次使用的标定表与窗口:
+    ``{file, window_start_utc, window_end_utc, distance_s}``。
+    ``windows`` 为 ``None`` 时按 ``datetime_value`` 从 ``offset_dir`` 选最近日表;
+    显式传 ``windows`` 时 ``file`` 取 ``source_csv``（未给则为 ``None``）。
     """
     if not isinstance(time_map, dict) or not time_map:
-        return {}, {}
+        return {}, {}, {}
     ids = list(time_map.keys())
     ns_in = []
     for du, raw in time_map.items():
@@ -142,8 +154,9 @@ def calibrate_time_with_offset(
         except (TypeError, ValueError):
             raise ValueError(f"time[{du}] 不是数值: {raw!r}") from None
 
+    selected_file = source_csv
     if windows is None:
-        _, windows = select_offset_csv(datetime_value, offset_dir)
+        selected_file, windows = select_offset_csv(datetime_value, offset_dir)
     if not windows:
         raise ValueError("标定表没有可用时间窗")
 
@@ -151,7 +164,20 @@ def calibrate_time_with_offset(
     if index < 0:
         logger.warning("事例时间无法选窗(NaN?), 时间偏移未施加")
         out = {str(du): int(round(v)) for du, v in zip(ids, ns_in)}
-        return out, {key: None for key in out}
+        info = {
+            "file": selected_file,
+            "window_start_utc": None,
+            "window_end_utc": None,
+            "distance_s": None,
+        }
+        return out, {key: None for key in out}, info
+    window_start, window_end = windows[index][0], windows[index][1]
+    info = {
+        "file": selected_file,
+        "window_start_utc": _utc_iso(window_start),
+        "window_end_utc": _utc_iso(window_end),
+        "distance_s": float(distance_s),
+    }
 
     offsets = windows[index][2]
     out: Dict[str, int] = {}
@@ -178,7 +204,7 @@ def calibrate_time_with_offset(
         logger.warning(f"事例时间不在任何标定窗口内, 取最近窗口(距 {distance_s:.0f} s)")
     if missing:
         logger.debug(f"{missing} 个 DU 不在标定窗口里, 时间未修正")
-    return out, toffset
+    return out, toffset, info
 
 
 def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: dict,
@@ -189,17 +215,19 @@ def calibrate_time(datetime_value: Union[str, datetime, float, int], time_map: d
     兼容接口: 只返回标定后 time; 需要同时拿到施加的偏移时用
     :func:`calibrate_time_with_offset`。
     """
-    out, _ = calibrate_time_with_offset(datetime_value, time_map, windows, offset_dir=offset_dir)
+    out, _, _ = calibrate_time_with_offset(datetime_value, time_map, windows, offset_dir=offset_dir)
     return out
 
 
 def calibrate_payload(payload: dict, windows: Optional[Sequence] = None,
-                      offset_dir: str = DEFAULT_OFFSET_DIR) -> dict:
+                      offset_dir: str = DEFAULT_OFFSET_DIR,
+                      source_csv: Optional[str] = None) -> dict:
     """输入一个事例的完整 payload, 返回**标定后的新 payload**(入参不被修改)。
 
     ``windows`` 为 ``None`` 时按该事例 ``datetime`` 从 ``offset_dir`` 挑最近的日表。
-    同时写入 ``time`` (标定后 ns) 与 ``toffset`` (施加的偏移 ns, 逐 DU);
-    ``time`` 不存在或为空时只做浅拷贝, 不写 ``toffset``; 非 dict 的 ``time`` 原样保留。
+    同时写入 ``time`` (标定后 ns)、``toffset`` (施加的偏移 ns, 逐 DU) 与
+    ``calibration`` (使用的标定文件与窗口信息);
+    ``time`` 不存在或为空时只做浅拷贝, 不写这些字段; 非 dict 的 ``time`` 原样保留。
     """
     if not isinstance(payload, dict):
         raise ValueError("payload 必须是事例 dict")
@@ -210,11 +238,12 @@ def calibrate_payload(payload: dict, windows: Optional[Sequence] = None,
     result = dict(payload)
     time_map = payload.get("time")
     if isinstance(time_map, dict) and time_map:
-        new_time, toffset = calibrate_time_with_offset(
-            datetime_value, time_map, windows, offset_dir=offset_dir
+        new_time, toffset, calibration = calibrate_time_with_offset(
+            datetime_value, time_map, windows, offset_dir=offset_dir, source_csv=source_csv
         )
         result["time"] = new_time
         result["toffset"] = toffset
+        result["calibration"] = calibration
     return result
 
 
@@ -227,7 +256,7 @@ def calibrate_yaml_times(source, output: Optional[str] = None,
     从 ``offset_dir`` 里选时间上最接近的日表。
     ``source`` 是 YAML 路径或已加载 dict; ``output`` 给了就写文件。
     返回 ``(data, output_path)``; 原文件其它字段原样保留, 每个带 ``time`` 的事例
-    同时写入 ``toffset``。
+    同时写入 ``toffset`` 与 ``calibration`` (使用的标定文件与窗口信息)。
     """
     if isinstance(source, (str, os.PathLike)):
         with open(os.fspath(source)) as handle:
@@ -239,7 +268,9 @@ def calibrate_yaml_times(source, output: Optional[str] = None,
     fixed_windows = _offset_windows(offset_csv) if offset_csv else None
     for key, payload in data.items():
         if isinstance(payload, dict):
-            data[key] = calibrate_payload(payload, fixed_windows, offset_dir=offset_dir)
+            data[key] = calibrate_payload(
+                payload, fixed_windows, offset_dir=offset_dir, source_csv=offset_csv
+            )
     if output is not None:
         with open(os.fspath(output), "w") as handle:
             yaml.dump(data, handle, Dumper=_Dumper)

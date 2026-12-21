@@ -37,7 +37,7 @@ from calibration.rtk_positions import (  # noqa: E402
     position_yaml,
 )
 from calibration.time_calibration import DEFAULT_OFFSET_DIR, calibrate_payload  # noqa: E402
-from time_position_offset import load_offset_windows  # noqa: E402
+from calibration.time_position_offset import load_offset_windows  # noqa: E402
 
 _Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _Dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
@@ -92,7 +92,9 @@ def run_calibration(
             continue
         row = record_payload(payload, status_root=status_root)
         if not skip_time_calibration:
-            row = calibrate_payload(row, windows=fixed_windows, offset_dir=offset_dir)
+            row = calibrate_payload(
+                row, windows=fixed_windows, offset_dir=offset_dir, source_csv=offset_csv
+            )
         data[key] = row
 
     if output is not None:
