@@ -6,6 +6,7 @@ import datetime
 import glob
 import multiprocessing
 import os
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -23,21 +24,27 @@ except Exception:
     PIL_AVAILABLE = False
 
 
-#: One entry per ``--reader``: which script reads the file, where its output
-#: goes, how its inputs are selected, and which flags it accepts.
 READERS = {
     "trigger": dict(script="readroot/read_header.py", out_date=None, pattern=None,
-                    trace_window=False, max_radius=False, sim_defaults=False,
-                    single_file=False),
+                    trace_window=False, max_radius=False, header_options=False,
+                    signal_reader="trace", uses_calibration=True,
+                    default_skip_stages=False, forced_skip=(), single_file=False),
     "coreas": dict(script="readroot/read_coreas.py", out_date="coreas",
                    pattern="adc_*.root", trace_window=True, max_radius=True,
-                   sim_defaults=True, single_file=False),
+                   header_options=True, signal_reader="header", uses_calibration=False,
+                   default_skip_stages=True, forced_skip=("footprint", "ringcut"),
+                   single_file=False),
     "starshape": dict(script="readroot/read_starshape.py", out_date="starshape",
                       pattern="*[sS]tshp*.root", trace_window=False, max_radius=False,
-                      sim_defaults=True, single_file=True),
+                      header_options=True, signal_reader="header", uses_calibration=False,
+                      default_skip_stages=True, forced_skip=("footprint", "ringcut"),
+                      single_file=True),
 }
 
 DEFAULT_CHANNEL = "XY"
+DEFAULT_LEFT = 0
+DEFAULT_RIGHT = 512
+CHANNELS = ("F", "X", "Y", "Z", "XY")
 
 
 @dataclass(frozen=True)
@@ -71,14 +78,14 @@ TaskResult = Tuple[str, int]
 
 def parse_datetime(s):
     formats = [
-        "%Y-%m-%dT%H:%M:%S",  # ISO
-        "%Y%m%d%H%M%S",  # 20251127153000
-        "%Y-%m-%d%H%M",  # 2025-11-271530
-        "%Y/%m/%d%H%M",  # 2025/11/271530
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y%m%d%H%M%S",
+        "%Y-%m-%d%H%M",
+        "%Y/%m/%d%H%M",
     ]
+    if len(s) < 14:
+        s = f"{s:0<14}"
     for fmt in formats:
-        if len(s) < 14:
-            s = f"{s:0<14}"
         try:
             return datetime.datetime.strptime(s, fmt)
         except ValueError:
@@ -89,7 +96,6 @@ def parse_datetime(s):
 def times_between(
     start: datetime.datetime, end: datetime.datetime
 ) -> Iterable[datetime.datetime]:
-    """Yield one datetime per day at midnight, from start's day up to (excluding) end."""
     cur = start.replace(hour=0, minute=0, second=0)
     one = datetime.timedelta(days=1)
     while cur < end:
@@ -97,9 +103,8 @@ def times_between(
         cur += one
 
 
-def _real_file_date(full_path: str) -> int | None:
-    """Return the date embedded in a real ``Trigger_<YYYYMMDD...>`` file name."""
-    parts = os.path.basename(full_path).split("_")
+def _real_file_date(name: str) -> int | None:
+    parts = name.split("_")
     if len(parts) < 2:
         return None
     try:
@@ -113,16 +118,15 @@ def _glob_under(base_path: str, pattern: str) -> list[str]:
 
 
 def _find_trigger_files(path: str, file_start: int, file_end: int) -> list[str]:
-    """``<path>/Trigger*.root`` whose name-embedded date is in ``[file_start, file_end]``."""
     logger.info(f"Searching directory: {path}")
     logger.info(f"File from {file_start} to {file_end}")
-    if not os.path.isdir(path):
+    try:
+        entries = os.listdir(path)
+    except OSError:
         logger.warning(f"Directory does not exist: {path}")
         return []
     selected = []
-    for name in sorted(os.listdir(path)):
-        if not (name.endswith(".root") and "Trigger" in name):
-            continue
+    for name in sorted(n for n in entries if n.endswith(".root") and "Trigger" in n):
         file_date = _real_file_date(name)
         if file_date is not None and file_start <= file_date <= file_end:
             selected.append(os.path.join(path, name))
@@ -131,11 +135,14 @@ def _find_trigger_files(path: str, file_start: int, file_end: int) -> list[str]:
 
 
 def find_input_files(reader: str, base_path: str) -> list[str]:
-    """Simulation inputs for ``reader``; selected from ``--base-path`` alone."""
     spec = READERS[reader]
-    if spec["single_file"] and os.path.isfile(base_path):
+    try:
+        mode = os.stat(base_path).st_mode
+    except OSError:
+        mode = None
+    if spec["single_file"] and mode is not None and stat.S_ISREG(mode):
         return [base_path]
-    if not os.path.isdir(base_path):
+    if mode is None or not stat.S_ISDIR(mode):
         logger.error(f"{reader} --base-path must be a ROOT file or directory: {base_path}")
         return []
     files = _glob_under(base_path, spec["pattern"])
@@ -149,24 +156,30 @@ def find_input_files(reader: str, base_path: str) -> list[str]:
 def _ensure_out_dir(path: Path, do_run: bool) -> None:
     if not do_run:
         return
-    if not path.exists():
-        path.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Created output directory: {path}")
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        return
+    logger.info(f"Created output directory: {path}")
 
 
 def get_file_bounds_for_date(
     start: datetime.datetime,
     end: datetime.datetime,
     current_date: datetime.datetime,
+    file_start: int | None = None,
+    file_end: int | None = None,
 ) -> tuple[int, int]:
-    file_start = int(start.strftime("%Y%m%d%H%M%S"))
-    file_end = int(end.strftime("%Y%m%d%H%M%S"))
+    if file_start is None:
+        file_start = int(start.strftime("%Y%m%d%H%M%S"))
+    if file_end is None:
+        file_end = int(end.strftime("%Y%m%d%H%M%S"))
 
     tmp_start = file_start
     tmp_end = file_end
     if end - current_date > datetime.timedelta(days=1):
         tmp_end = int(current_date.strftime("%Y%m%d") + "240000")
-    if current_date - start > datetime.timedelta(days=0):
+    if current_date > start:
         tmp_start = int(current_date.strftime("%Y%m%d") + "000000")
     return tmp_start, tmp_end
 
@@ -216,37 +229,46 @@ def build_tasks(
         file_path_list = find_input_files(args.reader, args.base_path)
         if not file_path_list:
             return []
+        if limit > 0:
+            file_path_list = file_path_list[:limit]
         _ensure_out_dir(Path(args.out_dir_base) / spec["out_date"], args.run)
-        tasks = make_tasks_for_file_paths(file_path_list, spec["out_date"], args)
-        return tasks[:limit] if limit > 0 else tasks
+        return make_tasks_for_file_paths(file_path_list, spec["out_date"], args)
 
+    file_start = int(start.strftime("%Y%m%d%H%M%S"))
+    file_end = int(end.strftime("%Y%m%d%H%M%S"))
     tasks: list[TaskSpec] = []
     for date in times_between(start, end):
         date_str = date.strftime("%Y/%m/%d")
         logger.info(f"Processing date: {date_str}")
         _ensure_out_dir(Path(args.out_dir_base) / date_str, args.run)
-        tmp_start, tmp_end = get_file_bounds_for_date(start, end, date)
+        tmp_start, tmp_end = get_file_bounds_for_date(
+            start, end, date, file_start=file_start, file_end=file_end
+        )
         file_path_list = _find_trigger_files(
             os.path.join(args.base_path, date_str), tmp_start, tmp_end
         )
+        if limit > 0:
+            remaining = limit - len(tasks)
+            file_path_list = file_path_list[:remaining]
         tasks.extend(make_tasks_for_file_paths(file_path_list, date_str, args))
         if limit > 0 and len(tasks) >= limit:
-            tasks = tasks[:limit]
             break
     return tasks
 
 
 def execute_tasks(tasks: list[TaskSpec], jobs: int) -> list[TaskResult]:
-    if jobs <= 1:
+    if not tasks:
+        return []
+    workers = min(jobs, len(tasks))
+    if workers <= 1:
         return [process_date(task) for task in tasks]
 
-    with multiprocessing.Pool(processes=jobs) as pool:
+    with multiprocessing.Pool(processes=workers) as pool:
         return pool.map(process_date, tasks, chunksize=1)
 
 
 def _file_stem(file_path: str) -> str:
-    """``.../Trigger_x.root`` -> ``Trigger_x`` (readers' and main.py's stem)."""
-    return os.path.basename(file_path).replace(".root", "")
+    return os.path.basename(file_path).removesuffix(".root")
 
 
 def make_readheader_command(
@@ -256,8 +278,8 @@ def make_readheader_command(
     reader: str = "trigger",
     max_events: int = 0,
     with_signal: bool = False,
-    left: int = 0,
-    right: int = 512,
+    left: int = DEFAULT_LEFT,
+    right: int = DEFAULT_RIGHT,
     channel: str = DEFAULT_CHANNEL,
     max_radius: float = 0.0,
 ) -> list[str]:
@@ -271,7 +293,7 @@ def make_readheader_command(
         "--out_dir_base",
         out_dir_base,
     ]
-    if spec["out_date"] is None:        # the trigger reader accepts none of these
+    if not spec["header_options"]:
         return cmd
     if max_events > 0:
         cmd += ["--max-events", str(max_events)]
@@ -286,8 +308,8 @@ def make_readheader_command(
 
 
 def make_readtrace_command(
-    file_path: str, date: str, out_dir_base: str, left: int = 0,
-    right: int = 512, channel: str = DEFAULT_CHANNEL,
+    file_path: str, date: str, out_dir_base: str, left: int = DEFAULT_LEFT,
+    right: int = DEFAULT_RIGHT, channel: str = DEFAULT_CHANNEL,
 ) -> list[str]:
     return [
         sys.executable,
@@ -313,7 +335,6 @@ def matching_yaml_path(
     with_signal: bool = False,
     channel: str = DEFAULT_CHANNEL,
 ) -> str:
-    """The YAML a reader writes for one ROOT file (= the file main.py consumes)."""
     suffix = f"_{channel}.yaml" if with_signal else ".yaml"
     return str(Path(out_dir_base) / date / f"{_file_stem(file_path)}{suffix}")
 
@@ -386,7 +407,8 @@ def merge_images_to_pdf(pdf_basename: str, with_signal: bool) -> bool:
     images = []
     for f in png_files:
         try:
-            images.append(Image.open(f).convert("RGB"))
+            with Image.open(f) as img:
+                images.append(img.convert("RGB"))
         except Exception as e:
             logger.warning(f"Warning: failed to open image {f}: {e}")
 
@@ -407,7 +429,6 @@ def merge_images_to_pdf(pdf_basename: str, with_signal: bool) -> bool:
 
 def _run_stage(cmd: list[str], file_path: str, *, do_run: bool, fatal: bool,
                level: str = "error", note: str = "") -> int | None:
-    """Log one stage command and (when ``do_run``) run it; return the abort code."""
     logger.info(" ".join(cmd))
     if not do_run:
         return None
@@ -422,30 +443,35 @@ def _run_stage(cmd: list[str], file_path: str, *, do_run: bool, fatal: bool,
     return None
 
 
-def _will_be_produced(path: str, do_run: bool) -> bool:
-    """A dry run logs the file a real run would produce."""
+def _would_exist(path: str, do_run: bool) -> bool:
     return not do_run or os.path.exists(path)
 
 
 def process_date(task: TaskSpec) -> TaskResult:
     file_path = task.file_path
+    spec = READERS[task.reader]
     if not task.skip_read:
-        if task.with_signal and task.reader == "trigger":
+        if task.with_signal and spec["signal_reader"] == "trace":
             read_cmd = make_readtrace_command(
-                file_path, task.date, task.out_dir_base, task.left, task.right, task.channel
+                file_path,
+                task.date,
+                task.out_dir_base,
+                left=task.left,
+                right=task.right,
+                channel=task.channel,
             )
         else:
             read_cmd = make_readheader_command(
                 file_path,
                 task.date,
                 task.out_dir_base,
-                task.reader,
-                task.max_events,
-                task.with_signal,
-                task.left,
-                task.right,
-                task.channel,
-                task.max_radius,
+                reader=task.reader,
+                max_events=task.max_events,
+                with_signal=task.with_signal,
+                left=task.left,
+                right=task.right,
+                channel=task.channel,
+                max_radius=task.max_radius,
             )
         code = _run_stage(read_cmd, file_path, do_run=task.do_run, fatal=True)
         if code is not None:
@@ -458,7 +484,7 @@ def process_date(task: TaskSpec) -> TaskResult:
     calibrated_yaml = calibrated_yaml_path(matching_yaml)
     main_input_yaml = matching_yaml
 
-    if task.reader != "trigger":
+    if not spec["uses_calibration"]:
         logger.info(
             f"{task.reader} YAML already carries du_xyz and a synthetic gps_time; "
             f"skipping calibration pipeline for {file_path}"
@@ -474,7 +500,7 @@ def process_date(task: TaskSpec) -> TaskResult:
             file_path, do_run=task.do_run, fatal=False, level="warning",
             note="; main.py will use the uncalibrated matching YAML",
         )
-        if _will_be_produced(calibrated_yaml, task.do_run):
+        if _would_exist(calibrated_yaml, task.do_run):
             main_input_yaml = calibrated_yaml
             logger.info(f"main.py will consume the calibrated YAML: {calibrated_yaml}")
 
@@ -615,20 +641,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--left",
         type=int,
-        default=0,
-        help="left parameter for read_trace.py (default 0)",
+        default=DEFAULT_LEFT,
+        help=f"left parameter for read_trace.py (default {DEFAULT_LEFT})",
     )
     ap.add_argument(
         "--right",
         type=int,
-        default=512,
-        help="right parameter for read_trace.py (default 512)",
+        default=DEFAULT_RIGHT,
+        help=f"right parameter for read_trace.py (default {DEFAULT_RIGHT})",
     )
     ap.add_argument(
         "--channel",
-        choices=["F", "X", "Y", "Z", "XY"],
-        default="XY",
-        help="Channel suffix for matching files when --with-signal is set (default XY)",
+        choices=list(CHANNELS),
+        default=DEFAULT_CHANNEL,
+        help=f"Channel suffix for matching files when --with-signal is set (default {DEFAULT_CHANNEL})",
     )
     ap.add_argument(
         "--skip-matching",
@@ -727,20 +753,15 @@ def parse_cli_args() -> tuple[argparse.Namespace, datetime.datetime | None,
 
     spec = READERS[args.reader]
     if args.skip_matching is None:
-        args.skip_matching = spec["sim_defaults"]
+        args.skip_matching = spec["default_skip_stages"]
     if args.skip_fingerprint is None:
-        args.skip_fingerprint = spec["sim_defaults"]
-    if spec["sim_defaults"]:
+        args.skip_fingerprint = spec["default_skip_stages"]
+    forced = set(spec["forced_skip"])
+    if "footprint" in forced:
         args.skip_footprint = True
+    if "ringcut" in forced:
         args.skip_ringcut = True
     return args, start, end
-
-
-def apply_task_limit(tasks: list[TaskSpec], limit: int) -> list[TaskSpec]:
-    if limit > 0:
-        tasks = tasks[:limit]
-        logger.info(f"Limited to {len(tasks)} tasks due to --limit flag")
-    return tasks
 
 
 def summarize_results(
@@ -770,7 +791,9 @@ def main() -> int:
     if not os.path.exists(args.base_path):
         logger.error(f"Base path does not exist: {args.base_path}")
         return 1
-    tasks = apply_task_limit(build_tasks(start, end, args, args.limit), args.limit)
+    tasks = build_tasks(start, end, args, args.limit)
+    if args.limit > 0:
+        logger.info(f"Limited to {len(tasks)} tasks due to --limit flag")
     return summarize_results(execute_tasks(tasks, args.jobs), start, end)
 
 
