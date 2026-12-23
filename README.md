@@ -62,13 +62,24 @@ trigger 的 TTree 类型由 `readroot/common.py` 的 `find_event_tree_key` 自�
 
 ## 安装
 
+推荐使用仓库自带的 conda 环境（Python 3.10.8，包含固定版本的流水线依赖及
+`conda-forge` 的 ROOT/PyROOT，可用于 `saveroot/`）：
+
+```bash
+conda env create -f environment.yml
+conda activate pmo_scripts
+```
+
+也可以使用已有的 Python 3.10 环境：
+
 ```bash
 pip install -r requirements.txt
 ```
 
 主要依赖：`numpy`、`scipy`、`numba`、`matplotlib`、`scienceplots`、`loguru`、
 `uproot`、`pyyaml`；测试依赖 `pytest`、`pytest-cov`。绘图到 PDF 合并需要
-`Pillow`（`loop.py` 中可选，缺失时跳过 PDF 生成）。
+`Pillow`（`loop.py` 中可选，缺失时跳过 PDF 生成）；重建/标定与 `saveroot`
+另外需要 `iminuit`、`h5py`、`awkward`（以及 PyROOT）。
 
 ## 使用
 
