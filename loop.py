@@ -561,7 +561,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--base-path",
-        default="/mnt/sdb2/users/m/mapx/DunhuangData/ROOTFile/TD",
+        default="/sharegp/project/Grand/DunhuangData/ROOTFile/TD",
         help=(
             "input path passed to the reader. trigger: base directory holding "
             "base-path/<date>/Trigger*.root; coreas: directory scanned "
