@@ -1,9 +1,8 @@
 # Conda environment for pmo_scripts.
 #
 # Versions of the Python packages are pinned to the verified conda `base`
-# environment on Apple Silicon (Python 3.10.8). ROOT is installed from
-# conda-forge so saveroot/select_events.py and select_and_calibrate.py can use
-# PyROOT; main.py / reconstruction_candidate only need the pip packages.
+# environment on Apple Silicon (Python 3.10.8). PyROOT is intentionally not
+# included here: saveroot/ scripts need a separate ROOT environment (see README).
 #
 # Create:
 #   conda env create -f environment.yml
@@ -11,7 +10,6 @@
 #
 # Verify:
 #   python -m pytest calibration/tests -q
-#   python -c "import ROOT"   # only when using saveroot/
 
 name: pmo_scripts
 channels:
@@ -19,7 +17,6 @@ channels:
 dependencies:
   - python=3.10.8
   - pip
-  - root>=6.28
   - pip:
       - numpy==2.2.6
       - scipy==1.15.3
