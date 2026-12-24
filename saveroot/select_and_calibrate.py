@@ -6,13 +6,16 @@ Reads a single selection YAML (e.g. ``*_SWM.yaml``) containing per-event:
 - ``index``: 0-based TTree entry index in the source ROOT file
 - ``event_number``: event number (cross-checked against the ROOT entry)
 - ``du_id``: surviving DU IDs
+- ``status_X``, ``status_Y``, ``status_Z``: per-channel DU status maps (DUs with
+  any non-``OK`` channel, or missing status, are removed)
 - ``time``: mapping ``{du_id: modified_nanoseconds}``
 - ``du_xyz``: mapping ``{du_id: [x, y, z]}`` (optional ``--position-yaml`` fallback)
 - ``seconds``: mapping ``{du_id: modified_seconds}`` (optional until finalized in YAML)
 
-Copies ``trun`` untouched and filters both ``teventadc`` and ``teventvoltage``:
+Updates ``trun`` metadata and filters both ``teventadc`` and ``teventvoltage``:
 - Keeps only selected events (by ``index``)
-- Keeps only surviving DUs (preserving original DU order in the ROOT entry)
+- Keeps only surviving DUs whose ``status_X``, ``status_Y``, and ``status_Z`` are all
+  ``"OK"`` (preserving original DU order in the ROOT entry)
 - Slices all per-DU 1D/2D vector branches and 3-strided ``gps_time``
 - Overwrites ``du_nanoseconds`` (and ``du_seconds`` when provided)
 - Populates ``pos_x``, ``pos_y``, ``pos_z`` in ``teventvoltage``
@@ -33,6 +36,8 @@ import yaml
 
 EVENT_TREES = ("teventadc", "teventvoltage")
 POS_BRANCHES = ("pos_x", "pos_y", "pos_z")
+STATUS_BRANCHES = ("status_X", "status_Y", "status_Z")
+GOOD_STATE = "OK"
 
 
 def parse_args() -> argparse.Namespace:
@@ -117,6 +122,14 @@ def load_selection_events(
             raise KeyError(f"Event {key!r} is missing 'event_number' field in {yaml_path}")
 
         du_ids = [int(d) for d in (payload.get("du_id") or [])]
+        status_maps = {
+            branch: _normalize_du_map(payload.get(branch))
+            for branch in STATUS_BRANCHES
+        }
+        good_du_ids = [
+            du for du in du_ids
+            if all(str(status_maps[b].get(du, "")).upper() == GOOD_STATE for b in STATUS_BRANCHES)
+        ]
         time_map = _normalize_du_map(payload.get("time"))
         seconds_map = _normalize_du_map(payload.get("seconds"))
         if not seconds_map and not warned_no_seconds:
@@ -138,7 +151,7 @@ def load_selection_events(
                 "key": str(key),
                 "index": int(payload["index"]),
                 "event_number": int(payload["event_number"]),
-                "du_set": set(du_ids),
+                "du_set": set(good_du_ids),
                 "time_map": time_map,
                 "seconds_map": seconds_map,
                 "du_xyz_map": du_xyz_map,

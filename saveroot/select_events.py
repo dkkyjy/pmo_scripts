@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Select events by YAML index/event_number and copy them to a new ROOT file.
 
-Performs event-level selection only:
-- Copies ``trun`` untouched.
-- Copies selected entries from ``teventadc`` and ``teventvoltage`` as-is
-  (no DU filtering, no branch overwriting).
+Performs event-level selection (no DU filtering, no overwriting of existing
+``du_nanoseconds`` or ``gps_offset``):
+- Updates ``trun`` ``data_generator`` and ``data_generator_version`` metadata.
+- Adds ``status_X`` / ``status_Y`` / ``status_Z`` (``vector<string>``) to
+  ``teventadc``, aligned with ``du_id`` (``"UNKNOWN"`` when missing).
+- Adds ``gps_offset_WYB`` (``vector<double>``) to both ``teventadc`` and
+  ``teventvoltage``, aligned with ``du_id`` (``NaN`` when ``null``/missing).
 - With ``--fill-positions``, populates ``teventvoltage`` ``pos_x``/``pos_y``/``pos_z``
   from each event's ``du_xyz`` (or ``--position-yaml`` fallback).
 """
@@ -12,6 +15,7 @@ Performs event-level selection only:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -22,6 +26,9 @@ import yaml
 
 EVENT_TREES = ("teventadc", "teventvoltage")
 POS_BRANCHES = ("pos_x", "pos_y", "pos_z")
+STATUS_BRANCHES = ("status_X", "status_Y", "status_Z")
+OFFSET_BRANCH = "gps_offset_WYB"
+UNKNOWN_STATE = "UNKNOWN"
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +68,11 @@ def parse_args() -> argparse.Namespace:
         "--position-yaml",
         default=None,
         help="Optional fallback YAML for du_xyz (implies --fill-positions).",
+    )
+    parser.add_argument(
+        "--sel-version",
+        default="X",
+        help="Selection version placeholder/value recorded in trun.data_generator_version.",
     )
     args = parser.parse_args()
     if args.position_yaml:
@@ -109,6 +121,11 @@ def load_event_targets(
             "key": str(key),
             "index": int(payload["index"]),
             "event_number": int(payload["event_number"]),
+            "status_maps": {
+                branch: _normalize_du_map(payload.get(branch))
+                for branch in STATUS_BRANCHES
+            },
+            "toffset_map": _normalize_du_map(payload.get("toffset")),
         }
         if fill_positions:
             du_xyz_raw = payload.get("du_xyz")
@@ -145,13 +162,52 @@ def resolve_input_root(
     raise FileNotFoundError(f"Input ROOT file not found: {candidate}")
 
 
+def copy_trun_with_version(
+    in_file: ROOT.TFile,
+    out_file: ROOT.TFile,
+    sel_version: str,
+) -> None:
+    """Copy ``trun`` and append selection info to generator metadata."""
+    trun = in_file.Get("trun")
+    if not trun:
+        return
+
+    trun.GetEntry(0)
+    orig_gen = str(trun.data_generator) if trun.GetBranch("data_generator") else ""
+    orig_ver = str(trun.data_generator_version) if trun.GetBranch("data_generator_version") else ""
+
+    new_gen = f"{orig_gen} + selection" if orig_gen else "selection"
+    ver_note = f"selection ({sel_version})"
+    new_ver = f"{orig_ver}; {ver_note}" if orig_ver else ver_note
+
+    if trun.GetBranch("data_generator"):
+        trun.SetBranchStatus("data_generator", 0)
+    if trun.GetBranch("data_generator_version"):
+        trun.SetBranchStatus("data_generator_version", 0)
+
+    out_file.cd()
+    trun_out = trun.CloneTree(0)
+    gen_buf = ROOT.std.string(new_gen)
+    ver_buf = ROOT.std.string(new_ver)
+    trun_out.Branch("data_generator", gen_buf)
+    trun_out.Branch("data_generator_version", ver_buf)
+
+    for i in range(int(trun.GetEntries())):
+        trun.GetEntry(i)
+        trun_out.Fill()
+
+    trun_out.Write("", ROOT.TObject.kOverwrite)
+
+
 def copy_selected_events(
     in_tree: ROOT.TTree,
     out_file: ROOT.TFile,
     events: List[Dict[str, Any]],
     fill_positions: bool = False,
+    add_status: bool = False,
+    add_offset: bool = True,
 ) -> int:
-    """Copy selected entries from ``in_tree`` into ``out_file`` without modification."""
+    """Copy selected entries from ``in_tree`` into ``out_file`` with metadata branches."""
     if fill_positions:
         missing_branches = [name for name in POS_BRANCHES if not in_tree.GetBranch(name)]
         if missing_branches:
@@ -162,6 +218,19 @@ def copy_selected_events(
 
     out_file.cd()
     out_tree = in_tree.CloneTree(0)
+
+    status_bufs: Dict[str, Any] = {}
+    if add_status:
+        for bname in STATUS_BRANCHES:
+            buf = ROOT.std.vector("std::string")()
+            status_bufs[bname] = buf
+            out_tree.Branch(bname, buf)
+
+    offset_buf = None
+    if add_offset:
+        offset_buf = ROOT.std.vector("double")()
+        out_tree.Branch(OFFSET_BRANCH, offset_buf)
+
     n_entries = int(in_tree.GetEntries())
     written = 0
 
@@ -179,8 +248,26 @@ def copy_selected_events(
                 f"ROOT event_number={root_ev_num} != YAML event_number={ev['event_number']}"
             )
 
+        du_ids = [int(du) for du in in_tree.du_id]
+
+        if add_status:
+            status_maps = ev["status_maps"]
+            for bname in STATUS_BRANCHES:
+                buf = status_bufs[bname]
+                buf.clear()
+                smap = status_maps[bname]
+                for du in du_ids:
+                    state = smap.get(du)
+                    buf.push_back(str(state) if state is not None and str(state) != "" else UNKNOWN_STATE)
+
+        if add_offset:
+            offset_buf.clear()
+            tmap = ev["toffset_map"]
+            for du in du_ids:
+                val = tmap.get(du)
+                offset_buf.push_back(math.nan if val is None else float(val))
+
         if fill_positions:
-            du_ids = [int(du) for du in in_tree.du_id]
             du_xyz_map = ev.get("du_xyz_map") or {}
             missing_dus = [du for du in du_ids if du not in du_xyz_map]
             if missing_dus:
@@ -235,11 +322,11 @@ def main() -> None:
         raise OSError(f"Failed to create output ROOT file: {out_root_path}")
 
     try:
-        trun = in_file.Get("trun")
-        if trun:
-            out_file.cd()
-            trun_out = trun.CloneTree(-1)
-            trun_out.Write("", ROOT.TObject.kOverwrite)
+        copy_trun_with_version(
+            in_file=in_file,
+            out_file=out_file,
+            sel_version=args.sel_version,
+        )
 
         for tree_name in EVENT_TREES:
             in_tree = in_file.Get(tree_name)
@@ -251,8 +338,14 @@ def main() -> None:
                 out_file=out_file,
                 events=events,
                 fill_positions=args.fill_positions and tree_name == "teventvoltage",
+                add_status=(tree_name == "teventadc"),
+                add_offset=True,
             )
             print(f"[INFO] {tree_name}: wrote {written} selected events -> {out_root_path}")
+            # Drop the tree proxy before the next Get(): holding the previous tree
+            # (whose vectors may be mutated in place) across the next Get() can
+            # segfault in PyROOT/cppyy.
+            del in_tree
     finally:
         out_file.Close()
         in_file.Close()
