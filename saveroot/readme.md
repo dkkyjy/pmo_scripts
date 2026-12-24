@@ -4,13 +4,17 @@ PyROOT utilities to filter events and DUs from GRAND/PMO ROOT files using a sele
 
 ## Scripts
 
-- **`select_events.py`** — **Event-level selection only**
-  - Copies `trun` untouched (`CloneTree(-1)`).
+- **`select_events.py`** — **Event-level selection + metadata embedding**
+  - Updates `trun` `data_generator` (` + selection`) and `data_generator_version` (`; selection (X)`, via `--sel-version`).
   - Copies selected entries from `teventadc` and `teventvoltage` by `index` (cross-checked against `event_number`).
-  - No DU filtering and no branch overwriting.
+  - Adds `status_X`, `status_Y`, `status_Z` (`vector<string>`) to `teventadc`, aligned with `du_id` (defaults to `"UNKNOWN"`).
+  - Adds `gps_offset_WYB` (`vector<double>`) to both `teventadc` and `teventvoltage` from YAML `toffset` (leaves original `gps_offset` and `du_nanoseconds` untouched; `null`/missing → `NaN`).
+  - With `--fill-positions` (or `--position-yaml`), populates `teventvoltage` `pos_x`/`pos_y`/`pos_z` from `du_xyz`.
+  - No DU filtering.
 - **`select_and_calibrate.py`** — **Event + DU selection and calibration**
-  - Selects events by `index` and filters DUs by `du_id` (preserving original DU order in the ROOT entry).
+  - Selects events by `index` and filters DUs by `du_id`, **always removing bad DUs** where any of `status_X`/`status_Y`/`status_Z` is not `"OK"` (missing status is treated as bad). Preserves original DU order in the ROOT entry and applies no multiplicity cut.
   - Updates `trun` metadata, slices per-DU branches, overwrites calibrated times, and populates `pos_x`/`pos_y`/`pos_z`.
+  - Does not add `status_X/Y/Z` or `gps_offset_WYB` branches.
 
 ### Usage
 ```bash
@@ -24,9 +28,21 @@ python saveroot/select_and_calibrate.py --yaml <final_SWM.yaml> -o <calibrated.r
 
 ---
 
-## Changed Trees, Branches & Fields (`select_and_calibrate.py`)
+## Changed Trees, Branches & Fields
 
-No branches are added or removed at the schema level; all edits happen within existing branches:
+### `select_events.py`
+
+| Tree | Branch / Field | Change |
+|---|---|---|
+| `trun` | `data_generator` | Appends ` + selection` |
+| `trun` | `data_generator_version` | Appends `; selection (X)` (`--sel-version`) |
+| `teventadc` | `status_X`, `status_Y`, `status_Z` | **New** `vector<string>` branches from YAML (defaults to `"UNKNOWN"`) |
+| `teventadc`, `teventvoltage` | `gps_offset_WYB` | **New** `vector<double>` branch from YAML `toffset` (`null`/missing → `NaN`); original `gps_offset` and `du_nanoseconds` unchanged |
+| `teventvoltage` | `pos_x`, `pos_y`, `pos_z` | Populated from YAML `du_xyz` when `--fill-positions` / `--position-yaml` is passed |
+
+### `select_and_calibrate.py`
+
+No branches are added or removed at the schema level; all edits happen within existing branches (and DUs with any non-`"OK"` channel in `status_X`/`status_Y`/`status_Z` are excluded from `keep_indices`):
 
 | Tree | Branch / Field | Change |
 |---|---|---|
