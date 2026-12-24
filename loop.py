@@ -28,7 +28,7 @@ READERS = {
     "trigger": dict(script="readroot/read_header.py", out_date=None, pattern=None,
                     trace_window=False, max_radius=False, header_options=False,
                     signal_reader="trace", uses_calibration=True,
-                    default_skip_stages=False, forced_skip=(), single_file=False),
+                    default_skip_stages=True, forced_skip=(), single_file=False),
     "coreas": dict(script="readroot/read_coreas.py", out_date="coreas",
                    pattern="adc_*.root", trace_window=True, max_radius=True,
                    header_options=True, signal_reader="header", uses_calibration=False,
@@ -365,8 +365,8 @@ def make_main_command(
     matching_file: str,
     fig_name: str,
     with_signal: bool = False,
-    skip_matching: bool = False,
-    skip_fingerprint: bool = False,
+    skip_matching: bool = True,
+    skip_fingerprint: bool = True,
     force_recompute: bool = False,
     min_detectors: int = 5,
     skip_footprint: bool = False,
@@ -375,10 +375,8 @@ def make_main_command(
     cmd = [sys.executable, "main.py", str(matching_file), "--fig_name", str(fig_name)]
     if with_signal:
         cmd.append("--with-signal")
-    if skip_matching:
-        cmd.append("--skip-matching")
-    if skip_fingerprint:
-        cmd.append("--skip-fingerprint")
+    cmd.append("--skip-matching" if skip_matching else "--no-skip-matching")
+    cmd.append("--skip-fingerprint" if skip_fingerprint else "--no-skip-fingerprint")
     if force_recompute:
         cmd.append("--force-recompute")
     if skip_footprint:
@@ -662,8 +660,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "pass --skip-matching through to main.py (skips the causality "
-            "matching stage). Default: on for --reader coreas, off for "
-            "--reader trigger. Override with --skip-matching/--no-skip-matching."
+            "matching stage). Default: on for all readers. Override with "
+            "--skip-matching/--no-skip-matching."
         ),
     )
     ap.add_argument(
@@ -672,9 +670,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "pass --skip-fingerprint through to main.py (skips the "
-            "time-difference fingerprint stage). Default: on for --reader "
-            "coreas, off for --reader trigger. Override with "
-            "--skip-fingerprint/--no-skip-fingerprint."
+            "time-difference fingerprint stage). Default: on for all readers. "
+            "Override with --skip-fingerprint/--no-skip-fingerprint."
         ),
     )
     ap.add_argument(

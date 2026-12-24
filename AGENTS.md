@@ -60,10 +60,11 @@ Invariants that are load-bearing:
   `fingerprint_computed = True` unconditionally and `run_pwm_stage` does
   `use_cache = … and not fingerprint_computed`; SWM gates on `pwm_computed`
   the same way. Alias: the 8th positional arg of `run_pwm_stage` is *not* an "enabled" flag.
-- **Reader-derived defaults** (`loop.py:896-920`): `coreas`/`starshape` default
-  `--skip-matching`/`--skip-fingerprint` on (`BooleanOptionalAction`, explicit flag wins) and
-  force `--skip-footprint`/`--skip-ringcut` on — those cuts only read the *static* `--det-pos`
-  file and would drop every sim event. There is **no CLI switch to re-enable the cuts for sims**.
+- **Reader-derived defaults** (`loop.py` `parse_cli_args`): all readers default
+  `--skip-matching`/`--skip-fingerprint` on (`BooleanOptionalAction`, `--no-skip-*` wins),
+  and `coreas`/`starshape` force `--skip-footprint`/`--skip-ringcut` on — those cuts only
+  read the *static* `--det-pos` file and would drop every sim event. There is **no CLI
+  switch to re-enable the cuts for sims**.
 - **Skip semantics differ by stage**: `--skip-matching` loads *source* metadata
   (`_load_event_metadata_map`), `--skip-fingerprint` prefers `<stem>_matched.yaml` when it exists
   (`skip_fingerprint_stage`). Both skip helpers are called before their `if skip_*` test, so their

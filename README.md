@@ -140,8 +140,8 @@ python loop.py --reader starshape \
 | `--with-signal` | 关 | 读取波形/幅值，并让 `main.py` 处理信号 |
 | `--left` / `--right` | `0` / `512` | `read_trace`（trigger）与 coreas reader 的采样窗口区间；starshape 无窗口概念，不透传 |
 | `--channel` | `XY` | 匹配文件通道后缀：`F`/`X`/`Y`/`Z`/`XY` |
-| `--skip-matching` / `--no-skip-matching` | 见下 | 跳过因果律匹配阶段 |
-| `--skip-fingerprint` / `--no-skip-fingerprint` | 见下 | 跳过指纹过滤阶段 |
+| `--skip-matching` / `--no-skip-matching` | 开 | 跳过因果律匹配阶段（`--no-skip-matching` 可关闭） |
+| `--skip-fingerprint` / `--no-skip-fingerprint` | 开 | 跳过指纹过滤阶段（`--no-skip-fingerprint` 可关闭） |
 | `--force-recompute` | 关 | 忽略已有 `_matched`/`_PWM`/`_SWM` 缓存并重算 |
 | `--max-events` | `0` | 转发给 coreas/starshape reader，只读前 N 个事件（0=全部） |
 | `--max-radius` | `0` | **仅 `--reader coreas` 生效**：按水平半径 `sqrt(x²+y²) ≤ R`（米，几何原点）只保留中心致密阵列的 DU，取空的事件整条丢弃；`0`=不裁剪。starshape/trigger 显式传入时静默忽略 |
@@ -150,12 +150,12 @@ python loop.py --reader starshape \
 | `--skip-ringcut` | coreas/starshape 下默认关 | 跳过定制化 d_max ring cut（trigger 默认启用；sim 默认跳过，见下文差异说明） |
 | `--offset-csv` | `./calibration/jul24_locked_xyz_additive_utc.csv` | 时间标定步骤用的标定 CSV |
 
-`--skip-matching` 与 `--skip-fingerprint` 默认值随 `--reader` 推导：
-**coreas / starshape 默认跳过**（模拟事件本身就是信号），**trigger 默认不跳过**。
+`--skip-matching` 与 `--skip-fingerprint` 默认对所有 reader 都启用（跳过 matching/fingerprint）。
 显式传入 `--skip-matching`/`--no-skip-matching`（指纹同理）可覆盖该默认。
 
 > 说明：这两个阶段是面向真实触发数据设计的——因果律匹配用于剔除偶然符合，
-> 指纹过滤用于剔除固定重复源。CoREAS/StarShape 模拟数据无此类噪声，默认跳过可省去开销。
+> 指纹过滤用于剔除固定重复源。需要做完整匹配/指纹时请显式传入
+> `--no-skip-matching --no-skip-fingerprint`。
 
 坐标没有开关：`main.py` 一律用 matching YAML 的逐事例 `du_xyz`。trigger 由 `loop.py`
 的 rtk 位置步骤写入，coreas 由 reader 从 run tree 写入，starshape 由 reader 把逐事例
@@ -204,8 +204,8 @@ python main.py ../Reco_Dir/2025/01/01/Trigger_xxx_toffset.yaml \
 | `--fig_name` | 输入文件名（去 `.yaml`） | 图表输出前缀 |
 | `--with-signal` | 关 | 启用信号幅值相关处理 |
 | `--force-recompute` | 关 | 忽略缓存重算 |
-| `--skip-matching` | 关 | 跳过匹配阶段，直接使用已有 `_matched.yaml` 缓存 |
-| `--skip-fingerprint` | 关 | 跳过指纹阶段，直接加载源 YAML |
+| `--skip-matching` / `--no-skip-matching` | 开 | 跳过匹配阶段（`--no-skip-matching` 可关闭）；默认跳过 |
+| `--skip-fingerprint` / `--no-skip-fingerprint` | 开 | 跳过指纹阶段（`--no-skip-fingerprint` 可关闭）；默认跳过 |
 | `--min-detectors` | `5` | 匹配阶段最少探测器数 |
 | `--skip-footprint` | 关 | 跳过 PWM→SWM 之间的 footprint 形状筛选 |
 | `--skip-ringcut` | 关 | 跳过 PWM→SWM 之间的 d_max ring cut |
@@ -223,7 +223,7 @@ python main.py ../Reco_Dir/2025/01/01/Trigger_xxx_toffset.yaml \
 | 输出目录 | `--out-dir-base` 下按 `yyyy/mm/dd` 分目录 | 固定子目录 `coreas/`、`starshape/` |
 | read 命令 | `read_header.py`；`--with-signal` 时改 `read_trace.py`（两条独立命令） | `read_coreas.py` / `read_starshape.py` |
 | `--left` / `--right` | 透传（`read_trace` 采样窗口） | coreas 透传（其 ADC 树型有窗口概念）；**starshape 不透传**（无窗口概念） |
-| `--skip-matching` / `--skip-fingerprint` | 默认 **False**（真实数据需做匹配/指纹） | 默认 **True**（模拟事件全视为信号） |
+| `--skip-matching` / `--skip-fingerprint` | 默认 **True** | 默认 **True** |
 | `--skip-footprint` / `--skip-ringcut` | 默认 **False**（启用定制化 cut） | 默认 **True**（跳过；见下） |
 | 时间/位置标定 | 默认启用 | 自动跳过（无真实 `gps_time`） |
 

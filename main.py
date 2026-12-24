@@ -121,16 +121,16 @@ def parse_args(argv):
     parser.add_argument(
         "--skip-matching",
         dest="skip_matching",
-        default=False,
-        action="store_true",
-        help="Skip the matching stage, assuming precomputed _matched cache files exist.",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Skip the matching stage (default: enabled; disable with --no-skip-matching).",
     )
     parser.add_argument(
         "--skip-fingerprint",
         dest="skip_fingerprint",
-        default=False,
-        action="store_true",
-        help="Skip the fingerprint stage and load source YAML payload directly.",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Skip the fingerprint stage (default: enabled; disable with --no-skip-fingerprint).",
     )
     parser.add_argument(
         "--min-detectors",
@@ -802,8 +802,8 @@ def main(
     fig_name,
     with_signal,
     force_recompute=False,
-    skip_matching=False,
-    skip_fingerprint=False,
+    skip_matching=True,
+    skip_fingerprint=True,
     skip_footprint=False,
     skip_ringcut=False,
     min_detectors=5,
