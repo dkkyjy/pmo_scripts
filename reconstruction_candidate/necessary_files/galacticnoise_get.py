@@ -1,15 +1,16 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import h5py
-import os
 from FFT_get import fftget
 from complex_expansion import expan
 from IFFT_get import ifftget
 from scipy.io import loadmat
 from scipy.interpolate import interp1d
 
-# 参数/数据文件目录: 相对本文件定位, 可用环境变量 RECON_PARAM_DIR 覆盖。
-_PARAM_DIR = os.environ.get('RECON_PARAM_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'parameter_files'))
+
+import os
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def gala(lst, N, f0, f1, show_flag):
@@ -23,8 +24,10 @@ def gala(lst, N, f0, f1, show_flag):
     # % ----------------------输出 - ---------------------------------- %
     # v_complex_double, galactic_v_time
 
-    # 银河噪声谱数据文件, 默认取 parameter_files/ 下的副本, 可用环境变量 RECON_GALACTIC_MAT 覆盖。
-    GALAshowFile = os.environ.get('RECON_GALACTIC_MAT', os.path.join(_PARAM_DIR, '30_250galactic.mat'))
+    # GALAshowFile = "./data/30_250galactic.mat"
+    # GALAshowFile = "/home/leimy/grand/zkw_code/30_250galactic.mat"
+    # gala() 中：
+    GALAshowFile = os.path.join(BASE_DIR, '30_250galactic.mat')
 
     GALAshow = h5py.File(GALAshowFile,"r")
     GALApsd_dbm = np.transpose(GALAshow['psd_narrow_huatu'])
@@ -137,14 +140,9 @@ def gala_new(lst, N_time, seed = None, rng = None):
 
     #-----------------------------------------------------------------------------
 
-    # 全天空功率 (PG) 数据文件, 默认取 parameter_files/ 下的副本, 可用环境变量 RECON_PG_MAT 覆盖。
-    PG_MAT_path = os.environ.get('RECON_PG_MAT', os.path.join(_PARAM_DIR, 'PG_ALL_jifen_perminute.mat'))
-    if not os.path.exists(PG_MAT_path):
-        raise FileNotFoundError(
-            f"未找到银河噪声功率数据文件: {PG_MAT_path}\n"
-            f"请将其放入 {_PARAM_DIR}/ , 或用环境变量 RECON_PG_MAT 指向实际路径。"
-        )
-    PG_MAT_file = loadmat(PG_MAT_path)
+    # PG_MAT_file = loadmat("/home/leimy/grand/zkw_code/PG_ALL_jifen_perminute.mat")
+    # gala_new() 中：
+    PG_MAT_file = loadmat(os.path.join(BASE_DIR, 'PG_ALL_jifen_perminute.mat'))
 
     key = next(
             k for k, v in PG_MAT_file.items()
@@ -154,9 +152,10 @@ def gala_new(lst, N_time, seed = None, rng = None):
 
     #-----------------------------------------------------------------------------
 
-    # 天线阻抗数据文件, 默认取 parameter_files/ 下的副本, 可用环境变量 RECON_ZANT_CSV 覆盖。
-    z_ant_path = os.environ.get('RECON_ZANT_CSV', os.path.join(_PARAM_DIR, 'Z_ant_3.2m.csv'))
-    raw = np.loadtxt(z_ant_path, delimiter = ",", skiprows = 1)
+    # raw = np.loadtxt("/home/leimy/grand/zkw_code/parameter_files/Z_ant_3.2m.csv", delimiter = ",", skiprows = 1)
+
+    # gala_new() 中：
+    raw = np.loadtxt(os.path.join(BASE_DIR, 'parameter_files', 'Z_ant_3.2m.csv'), delimiter = ",", skiprows = 1)
 
     Z_ant_1MHz = np.column_stack([
             raw[:, 1] + 1j * raw[:, 2],   # X 端口
