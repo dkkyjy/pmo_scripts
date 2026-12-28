@@ -1,16 +1,15 @@
 import os
+import matplotlib.pyplot as plt
 import sys
-import glob
 import numpy as np
+from scipy.interpolate import interp1d
+from scipy.signal import hilbert, windows # 引入希尔伯特变换和窗函数
+from scipy import integrate # 引入数值积分函数
+import iminuit
+import glob
 import scipy.io
 import uproot
-import iminuit
 import scienceplots
-import matplotlib.pyplot as plt
-from scipy.interpolate import interp1d
-from scipy.signal import windows
-from scipy import integrate
-from logger_config import logger
 
 plt.rcParams.update({"text.usetex": False})
 plt.style.use(['science', 'grid', 'no-latex'])
@@ -20,188 +19,35 @@ plt.style.use(['science', 'grid', 'no-latex'])
 #--------------------------------------------------------------------------
 
 # 这部分为自定义函数, 见文件夹python代码文件
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'necessary_files'))
 
-from equivalent import CEL # 引入计算天线有效长度的函数
-from galacticnoise_get import gala # 引入获取银河噪声的函数
-from Time_domain_Shower_Edata_get import time_data_get # 引入获取时域簇射电场数据的函数
-from vad2voc import vad2voc # 引入从Vad计算Voc的核心函数
+from galacticnoise_get import gala_new # 引入获取银河噪声的函数
+from vad2voc_fixed import vad2voc # 引入从Vad计算Voc的核心函数 (新版, 支持直接传真实频点)
 from interpolation_ import inter
 from complex_expansion import expan
-import AiresInfoFunctions as aires
 import coordinatesystems, helper
-import models as atm
-from _optimized_read_matching_times_graph import optimized_read_matching_times_graph
-
-from readroot.common import find_event_tree_key, parse_sim_base_time
+import dunhuang_atmosphere as atm
+from array_layout import array_layout
 
 #--------------------------------------------------------------------------
 
 # 定义一些全局参数和常量
 
-c = 299792458 # 光速 (m/s)
-
 tukey_wind = windows.tukey(200) # 创建一个长度为200的Tukey窗函数
 time_wind = 100 # 定义时间窗口大小
-
-flower, fupper = 30, 201 # 定义频率范围的下界和上界, MHz
 
 thetaList, phiList = np.linspace(90, 180, 6), np.linspace(0, 360, 6) # 定义初始角度列表, 用于波前拟合的初始猜测
 
 xList, yList, zList = np.linspace(-3e5, 3e5, 4), np.linspace(-3e5, 3e5, 4), np.linspace(1e3, 2e4, 4) # 定义网格搜索的 Xmax 位置列表, 单位为m
 
-N, f0, f1 = 2000, 1.0, np.linspace(0, 1000, 1001) # 定义频率点数和频率范围, MHz
+magnetic_field_vector = helper.spherical_to_cartesian(np.deg2rad(60.79) + np.pi / 2, 0) # GRAND 站点的地磁场矢量, 单位矢量, 笛卡尔坐标系下
 
-# magnetic_field_vector = helper.spherical_to_cartesian(np.deg2rad(60.79) + np.pi / 2, 0) # GRAND 站点的地磁场矢量, 单位矢量, 笛卡尔坐标系下
-magnetic_field_vector = helper.spherical_to_cartesian(np.pi / 2 - np.deg2rad(60.79), 180 * np.pi / 180) # GRAND 站点的地磁场矢量, 单位矢量, 笛卡尔坐标系下
-logger.info(f"Magnetic field vector (cartesian): {magnetic_field_vector}")
-# ? ? ? ? ? 地磁场矢量方位角 0.36 deg ?
+SITE_ALTITUDE_M = 1280.0  # 保留旧版参考原点海拔; 使用同一 RTK 原点的实测值核对
 
 #--------------------------------------------------------------------------
-# 惰性加载模块级全局变量，避免 import 时触发文件 IO 和目录创建
 
-_DU_POSITION = None
-_DU_ALL_POSITIONS_ROTATED = None
-_DU_POSITION_CACHE = {}
-_DU_ROTATION_MATRIX = np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]])
-
-efield_rec_dir = './Reconstruction/' # 结果保存目录
-
-def _ensure_output_dir():
-    """惰性创建结果输出目录。"""
-    if not os.path.exists(efield_rec_dir):
-        os.makedirs(efield_rec_dir)
-
-def _read_du_position_table(path):
-    """读取 DU 位置表，兼容空格分隔（GP65）与逗号分隔（CoREAS ``du_coords.txt``）。"""
-    try:
-        return np.loadtxt(path)  # GP65 使用空格/制表符分隔
-    except ValueError:
-        return np.loadtxt(path, delimiter=',')  # CoREAS 使用逗号分隔
-
-
-def _load_du_position(det_pos_path=None):
-    """惰性加载 DU 位置数据并计算旋转后坐标。
-
-    ``det_pos_path`` 为 ``None`` 时沿用历史上的
-    ``_gp65_rtksort_2002_DU7.txt``（相对当前工作目录），保持生产行为不变；
-    传入 CoREAS 的 ``du_coords.txt`` 等文件即可切换探测器布局。
-    """
-    global _DU_POSITION, _DU_ALL_POSITIONS_ROTATED
-    key = det_pos_path or "_gp65_rtksort_2002_DU7.txt"
-    cached = _DU_POSITION_CACHE.get(key)
-    if cached is None:
-        position = _read_du_position_table(key)
-        all_positions = np.stack(
-            (np.array(position[:, 1]), np.array(position[:, 2]), np.array(position[:, 3])),
-            axis=1,
-        )
-        rotated = np.dot(_DU_ROTATION_MATRIX, all_positions.T).T
-        cached = (position, rotated)
-        _DU_POSITION_CACHE[key] = cached
-    _DU_POSITION, _DU_ALL_POSITIONS_ROTATED = cached
-    return cached
-
-
-def _synthesize_gps_times(root_path, event_number, n_du):
-    """为无 ``gps_time`` 向量的 CoREAS ``tadc`` 树合成扁平 GPS 时间轴。
-
-    复用 :func:`readroot.common.parse_sim_base_time` 从 run 目录名解析基准时间，
-    并按每个 DU 重复 ``[date, hhmmss, epoch + event_number]`` 三元组，使其与真实
-    ``teventadc`` 树的 ``gps_time`` 布局（长度 ``3 * n_du``）一致。
-    """
-    base = parse_sim_base_time(root_path)
-    if base is None:
-        logger.warning(f"无法从路径解析 CoREAS 基准时间，gps_time 置零: {root_path}")
-        return np.zeros(3 * n_du, dtype=int)
-    date_int, hhmmss_int, epoch = base
-    row = [int(date_int), int(hhmmss_int), int(epoch) + int(event_number)]
-    return np.array(row * n_du, dtype=int)
-
-
-def _resolve_coreas_det_pos(root_path, det_pos_path):
-    """为 CoREAS 输入选定 DU 坐标表。
-
-    优先级：显式 ``det_pos_path`` → 环境变量 ``RECON_COREAS_DET_POS`` →
-    在 root 文件同级/上级目录查找 ``du_coords.txt``。CoREAS 的 DU id 与 GP65 生产
-    表（``_gp65_rtksort_2002_DU7.txt``）不重合，必须使用独立的坐标表。
-    """
-    if det_pos_path:
-        return det_pos_path
-    env_path = os.environ.get("RECON_COREAS_DET_POS")
-    if env_path:
-        return env_path
-    start = os.path.dirname(os.path.abspath(root_path))
-    for base in (start, os.path.dirname(start)):
-        candidate = os.path.join(base, "du_coords.txt")
-        if os.path.exists(candidate):
-            return candidate
-    raise FileNotFoundError(
-        "CoREAS 输入需要 DU 坐标表（du_coords.txt），请通过 det_pos_path 参数或 "
-        f"RECON_COREAS_DET_POS 环境变量指定: {root_path}"
-    )
-
-
-def _load_du_position_for_input(root_path, det_pos_path=None):
-    """根据输入 tree 类型加载合适的 DU 坐标表。
-
-    ``teventadc``（真实 trigger）沿用生产表；``tadc``（CoREAS）使用
-    :func:`_resolve_coreas_det_pos` 选定的独立坐标表。返回
-    ``(tree_kind, DU_position, DU_all_positions_rotated)``。
-    """
-    probe_file = uproot.open(root_path)
-    try:
-        tree_kind = find_event_tree_key(list(probe_file.keys()), root_path)[1]
-    finally:
-        probe_file.close()
-    if tree_kind == "tadc":
-        position, rotated = _load_du_position(_resolve_coreas_det_pos(root_path, det_pos_path))
-    else:
-        position, rotated = _load_du_position(det_pos_path)
-    return tree_kind, position, rotated
-
-
-def _read_event_arrays(root_path, event_index):
-    """读取指定事件的 ADC 波形，统一 ``teventadc`` 与 CoREAS ``tadc`` 两种 schema。
-
-    返回 ``(tree_kind, event_num, du_ids, gps_time_flat, du_nanoseconds,
-    trace_1, trace_2, trace_3)``。真实 trigger 的 ``teventadc`` 直接提供
-    ``trace_1/2/3`` 与 ``gps_time``；CoREAS 的 ``tadc`` 提供 ``trace_ch``
-    （形状 ``(n_du, 3, n_time)``）且 ``gps_time`` 为空，需要合成。
-    """
-    root_file = uproot.open(root_path)
-    try:
-        key, tree_kind = find_event_tree_key(list(root_file.keys()), root_path)
-        tree = root_file[key]
-        if tree_kind == "teventadc":
-            data = tree.arrays(
-                ["event_number", "du_id", "gps_time", "du_seconds", "du_nanoseconds",
-                 "trace_1", "trace_2", "trace_3"],
-                library="ak",
-            )
-            data = data[int(event_index)]
-            event_num = data["event_number"]
-            du_ids_all = np.array(data["du_id"])
-            gps_time = data["gps_time"]
-            du_nanoseconds = np.array(data["du_nanoseconds"])
-            trace_1 = np.array(data["trace_1"])
-            trace_2 = np.array(data["trace_2"])
-            trace_3 = np.array(data["trace_3"])
-        else:  # tadc (CoREAS/Dunhuang simulation)
-            data = tree.arrays(
-                ["event_number", "du_id", "du_nanoseconds", "trace_ch"],
-                library="ak",
-            )
-            data = data[int(event_index)]
-            event_num = data["event_number"]
-            du_ids_all = np.array(data["du_id"])
-            du_nanoseconds = np.array(data["du_nanoseconds"])
-            trace_ch = np.array(data["trace_ch"].to_list())  # (n_du, 3, n_time)
-            trace_1, trace_2, trace_3 = trace_ch[:, 0], trace_ch[:, 1], trace_ch[:, 2]
-            gps_time = _synthesize_gps_times(root_path, int(event_num), len(du_ids_all))
-    finally:
-        root_file.close()
-    return tree_kind, event_num, du_ids_all, gps_time, du_nanoseconds, trace_1, trace_2, trace_3
+efield_rec_dir = './Reconstruction_calibrated_root_file/'
+if not os.path.exists(efield_rec_dir): os.makedirs(efield_rec_dir)
 
 #--------------------------------------------------------------------------
 
@@ -233,93 +79,103 @@ def rotation_m(theta, phi):
                      [             -np.sin(theta),            0,               np.cos(theta)]])
 
 #--------------------------------------------------------------------------
-#--------------------------------------------------------------------------
 
-def e_recons(Voc, Lce, Vnoise):
-    # 电场重建函数, 最小二乘法 (3分量), 频域输入: Voc (开路电压), Lce (天线有效长度), Vnoise (噪声电压)
-    n_freqs = fupper - flower
-    Et_rec = np.zeros(n_freqs, dtype=complex)
-    Ep_rec = np.zeros(n_freqs, dtype=complex)
-    invM_Ett = np.zeros(n_freqs)
-    invM_Epp = np.zeros(n_freqs)
-    
-    for idx, ff in enumerate(range(flower, fupper)): # 遍历频率范围
-        freq = ff # 当前频率
-        V1, V2, V3 = Voc[freq, :] # 获取当前频率下三个端口的电压
-        
-        A = np.array([[Lce[freq, 0, 0], Lce[freq, 1, 0]],
-                      [Lce[freq, 0, 1], Lce[freq, 1, 1]],
-                      [Lce[freq, 0, 2], Lce[freq, 1, 2]]]) # 构建天线响应矩阵 A (3x2矩阵，假设电场只有theta和phi分量)
-        
-        sig_V = np.array([[abs(Vnoise[freq, 0]) ** 2, 0, 0], 
-                          [0, abs(Vnoise[freq, 1]) ** 2, 0],
-                          [0, 0, abs(Vnoise[freq, 2]) ** 2]]) # 构建噪声协方差矩阵 sig_V (对角阵), 使用噪声幅度平方作为方差
-        
-        #AT = A.T # A的转置
-        AT = A.conj().T # A的共轭转置, 因为A是复数矩阵 ; 这样做会更好 ? ? ?
-        
-        #sig_V_inv = np.linalg.inv(sig_V) # 噪声矩阵求逆
+def e_recons_real_MHz(Voc, Lce, Vnoise):
+    """真实频点版: Voc / Lce / Vnoise 第一维为同一频点数组 (30-250MHz 内的真实 rfft 频点)."""
+    nfreq = Voc.shape[0]
+    Et_rec, Ep_rec = np.zeros(nfreq, dtype = complex), np.zeros(nfreq, dtype = complex)
+    invM_Ett = np.zeros(nfreq); invM_Epp = np.zeros(nfreq); invM_Etp = np.zeros(nfreq, dtype = complex)
+
+    for k in range(nfreq):
+        V1, V2, V3 = Voc[k, :]
+        A = np.array([[Lce[k, 0, 0], Lce[k, 1, 0]],
+                      [Lce[k, 0, 1], Lce[k, 1, 1]],
+                      [Lce[k, 0, 2], Lce[k, 1, 2]]])          # (3,2)
+        sig_V = np.diag(np.abs(Vnoise[k, :]) ** 2)            # (3,3) 对角
+        # sig_V_inv = np.linalg.solve(sig_V, np.eye(3))
         sig_V_inv = np.linalg.solve(sig_V, np.eye(sig_V.shape[0], dtype = sig_V.dtype)) # 用 solve 等价计算 sig_V_inv，避免显式求逆放大数值误差
-
-        ATsig = np.dot(AT, sig_V_inv) # AT * sig_V_inv
-        ATVA = np.dot(ATsig, A) # AT * sig_V_inv * A (信息矩阵)
-        
-        #ATVA_inv = np.linalg.inv(ATVA) # 信息矩阵求逆 (协方差矩阵)
+        AT = A.conj().T
+        ATVA = AT @ sig_V_inv @ A
+        # ATVA_inv = np.linalg.solve(ATVA, np.eye(2))
         ATVA_inv = np.linalg.solve(ATVA, np.eye(ATVA.shape[0], dtype = ATVA.dtype)) # 用 solve 等价计算 ATVA_inv，避免显式求逆带来的病态放大
+        A_ = ATVA_inv @ AT @ sig_V_inv
+        et, ep = A_ @ np.array([V1, V2, V3])
+        Et_rec[k], Ep_rec[k] = et, ep
+        invM_Ett[k], invM_Epp[k], invM_Etp[k] = ATVA_inv[0, 0], ATVA_inv[1, 1], ATVA_inv[0, 1]
 
-        invAT = np.dot(ATVA_inv, AT) # (AT * sig_V_inv * A)^-1 * AT
-        A_ = np.dot(invAT, sig_V_inv) # 最终的重建矩阵 (最小二乘解)
-        V = np.array([V1, V2, V3]) # 电压向量
-        et, ep = np.dot(A_, V) # 重建电场 (theta, phi)
-        
-        Et_rec[idx], Ep_rec[idx] = et, ep # 保存结果
-        invM_Ett[idx], invM_Epp[idx] = ATVA_inv[0, 0], ATVA_inv[1, 1] # 保存不确定度信息
-
-    E_inv = np.array([invM_Ett, invM_Epp]) # 组合不确定度
-    
-    return (Et_rec), (Ep_rec), (E_inv) # 返回重建电场和不确定度
+    return Et_rec, Ep_rec, np.array([invM_Ett, invM_Epp, invM_Etp])
 
 #--------------------------------------------------------------------------
-_PARAM_DIR = os.path.join(os.path.dirname(__file__), 'parameter_files')
-REfile_grand = os.path.join(_PARAM_DIR, 'EFL_data_3.2m_XYZ_20250313.mat') # 注意: 这里也是硬编码的路径, 指向 GRAND 天线的有效长度数据文件
+
+REfile_grand = '/sharegp/project/Grand/pmo_scripts/reconstruction_candidate/parameter_files/EFL_data_3.2m_XYZ_20250313.mat' # 注意: 这里也是硬编码的路径, 指向 GRAND 天线的有效长度数据文件
 
 mat_data = scipy.io.loadmat(REfile_grand)
 EFL_all_grand = mat_data['EFL_all']
 
-def get_lec_grand(e_theta, e_phi, N, f0):
+def _interp_complex_1d(f_src, y_src, f_tar, kind = "cubic"):
     """
-    获取 GRAND 天线的有效长度 (Effective Length)。
-    
-    该函数从加载的 GRAND 天线响应数据中插值获取特定方向的有效长度，并将其转换到球面坐标系。
-    
-    参数:
-        e_theta (float): 天顶角 (度)。
-        e_phi (float): 方位角 (度)。
-        N (int): 频率点数。
-        f0 (float): 频率步长。
-    
-    返回:
-        numpy.ndarray: 球面坐标系下的有效长度矩阵 (N x 3 x 3)。
+    复数一维插值 (实部/虚部分别插值, 与 vad2voc 风格一致).
+    范围外的频点置 0 (与 get_lec_grand 中 expan 在 30-250 MHz 之外为 0 的行为一致).
     """
+    f_src = np.asarray(f_src, dtype = float)
+    f_tar = np.asarray(f_tar, dtype = float)
+    y_src = np.asarray(y_src).reshape(len(f_src), -1)      # (Nsrc, 1)
 
-    # 插值获取辐射方向图数据
-    e_radiation = inter(EFL_all_grand, e_theta, e_phi)
-    Lce = np.zeros((N, 3, 3), dtype = complex)
-    
-    # 展开复数系数
-    for i in range(3):
-        for p in range(3):
-            f, Lce[:, i, p] = expan(N, f0, 30, 250, e_radiation[:, p, i])
-            
-    # 坐标转换：笛卡尔 -> 球面
-    R_sph2cart = rotation_m(e_theta * np.pi / 180, e_phi * np.pi / 180)
-    R_cart2sph = np.linalg.inv(np.matrix(R_sph2cart))
-    Lce_sphere_ = np.zeros((N, 3, 3), dtype = complex)
-    for i in range(2000):
-        for j in range(3):
-            Lce_sphere_[i,:,j] = np.dot(R_cart2sph,Lce[i,:,j])
-    
-    return Lce_sphere_
+    out = np.empty((f_tar.size, y_src.shape[1]), dtype = np.complex128)
+    for k in range(y_src.shape[1]):
+        re_f = interp1d(f_src, y_src[:, k].real, kind = kind, bounds_error = False, fill_value = 0.0)
+        im_f = interp1d(f_src, y_src[:, k].imag, kind = kind, bounds_error = False, fill_value = 0.0)
+        out[:, k] = re_f(f_tar) + 1j * im_f(f_tar)
+
+    return out[:, 0]   # 返回 1D
+
+# 真实频点版有效长度: 可指定天顶角/方位角/任意频点数组
+def get_lec_grand_real_MHz(e_theta, e_phi, freq_target_MHz):
+    """
+    获取 GRAND 天线在指定真实频点上的有效长度 (球面坐标系).
+
+    参数
+    ----
+    e_theta : float, 天顶角 (度), 与 get_lec_grand 完全一致.
+    e_phi : float, 方位角 (度), 与 get_lec_grand 完全一致.
+    freq_target_MHz : array_like
+        目标频点数组 (MHz), 可为真实 FFT 频点 (如 0.488 MHz 间隔).
+        仅 30-250 MHz 内的频点有效, 范围外置 0.
+
+    返回
+    ----
+    Lce_sphere_real : (Nfreq_target, 3, 3) complex
+        索引 [频点, 球面分量, 端口]:
+          分量 0 = theta, 1 = phi, 2 = r;
+          端口 0/1/2 = X/Y/Z.
+        与 get_lec_grand 返回语义完全一致 (可直接给 e_recons 用 [:, 0, p] 与 [:, 1, p]),
+        只是频率轴由 1 MHz 网格换成你指定的 freq_target_MHz.
+    """
+    freq_target_MHz = np.asarray(freq_target_MHz, dtype = float)
+
+    # 1) 取该方向的辐射响应 (与原函数相同)
+    e_radiation = inter(EFL_all_grand, e_theta, e_phi)     # (221, 3 ports, 3 comps)
+
+    nfreq = freq_target_MHz.size
+    Lce_cart_real = np.zeros((nfreq, 3, 3), dtype = complex)   # [freq, comp, port]
+
+    # 2) 把 1 MHz 网格频响插值到目标真实频点
+    for i in range(3):        # 笛卡尔分量
+        for p in range(3):    # 端口
+            Lce_cart_real[:, i, p] = _interp_complex_1d(
+                np.arange(30, 251, 1), e_radiation[:, p, i], freq_target_MHz, kind = "cubic"
+            )
+
+    # 3) 笛卡尔 -> 球面 (与原函数相同, 修掉了硬编码 2000 的隐患)
+    R_sph2cart = rotation_m(e_theta * np.pi / 180.0, e_phi * np.pi / 180.0)
+    R_cart2sph = np.asarray(np.linalg.inv(np.matrix(R_sph2cart)))
+
+    Lce_sphere_real = np.zeros((nfreq, 3, 3), dtype = complex)
+    for i in range(nfreq):
+        for j in range(3):    # 端口
+            Lce_sphere_real[i, :, j] = R_cart2sph @ Lce_cart_real[i, :, j]
+
+    return Lce_sphere_real
 
 #--------------------------------------------------------------------------
 
@@ -411,108 +267,285 @@ def PWF_fit(x, y, z, ant_t, theta0, phi0):
 
     theta = m.values["theta"]
     phi = m.values["phi"]
-    fval = m.fval
+    # fval = m.fval
+    fval = m.fval if m.valid and np.isfinite(m.fval) else np.inf
     
-    return theta, phi, fval
+    return theta, phi, fval / (len(x) - 2)
 
 #--------------------------------------------------------------------------
 
-def efield_recons_from_efield_PWF(root_path, event_number_int, det_pos_path=None): # 基于平面波前拟合 (PWF) 的电场重建
+def read_root_file_from_path(root_path, event_number_int):
 
-    logger.info(f"Starting E-field reconstruction using PWF from {root_path}, event: {int(event_number_int)}")
+    # event_number_int 沿用旧接口，表示文件内从 0 开始的 entry。
+    entry = int(event_number_int)
+    adc_keys = ['event_number', 'du_id', 'gps_time', 'du_seconds', 'du_nanoseconds', 'trace_1', 'trace_2', 'trace_3']
+    pos_keys = ['event_number', 'du_id', 'pos_x', 'pos_y', 'pos_z']
 
-    _ensure_output_dir()
+    with uproot.open(root_path) as root_file:
+        adc_tree = root_file['teventadc']
+        pos_tree = root_file['teventvoltage']
+        if not 0 <= entry < min(adc_tree.num_entries, pos_tree.num_entries): raise IndexError(f'entry {entry} 超出两棵树的共同范围')
+        data = adc_tree.arrays(adc_keys, entry_start = entry, entry_stop = entry + 1, library = 'ak')[0]
+        pos = pos_tree.arrays(pos_keys, entry_start = entry, entry_stop = entry + 1, library = 'ak')[0]
 
-    # 判定 tree 类型（teventadc / tadc），据此选择 DU 坐标表
-    _tree_kind, DU_position, DU_all_positions_rotated = _load_du_position_for_input(root_path, det_pos_path)
+    event_num = int(data['event_number'])
+    du_ids_all = np.asarray(data['du_id'])
+    input_du_count = len(du_ids_all)
+
+    if event_num != int(pos['event_number']) or not np.array_equal(du_ids_all, np.asarray(pos['du_id'])):
+        raise ValueError(f'entry {entry}: 两棵树的 event_number、DU 编号或顺序不一致')
+
+    if np.unique(du_ids_all).size != input_du_count:
+        raise ValueError(f'entry {entry}: 出现重复 DU 编号')
+
+    if input_du_count < 6:
+        skip_reason = f'校准文件只有 {input_du_count} 个 DU，少于 6 个'
+        print(f'[SKIP] event {event_num}: {skip_reason}', flush = True)
+        return None
+
+    # ROOT 为北、东、上，原重建为北、西、上。z 仍为相对高度。
+    DU_positions_rotated = np.column_stack([np.asarray(pos['pos_x']), -np.asarray(pos['pos_y']),
+                                            np.asarray(pos['pos_z'])]).astype(float)
+
+    du_gps_s = np.asarray(data['gps_time'], dtype = float)[2::3]
+    du_seconds = np.asarray(data['du_seconds'], dtype = np.int64)
+    du_nanoseconds = np.asarray(data['du_nanoseconds'], dtype = float)
+
+    if DU_positions_rotated.shape != (input_du_count, 3) or not np.isfinite(DU_positions_rotated).all():
+        raise ValueError(f'entry {entry}: DU 坐标无效')
+    if any(a.shape != du_ids_all.shape for a in (du_seconds, du_nanoseconds, du_gps_s)):
+        raise ValueError(f'entry {entry}: DU 与时间数组长度不一致')
+
+    # 同一秒直接使用校准后的纳秒。若跨秒，只统一时间原点，不再做 offset 修正。
+    du_nanoseconds += (du_seconds - du_seconds[0]) * 1e9
+    valid = du_gps_s[np.isfinite(du_gps_s) & (du_gps_s >= 1e9)]
+    if valid.size == 0:
+        skip_reason = '没有有效的 GPS 时间'
+        print(f'[SKIP] event {event_num}: {skip_reason}', flush = True)
+        return None
+
+    event_gps_s = float(valid[0])
+    LST_time = int(np.rint(gps_to_lst(event_gps_s)[0])) % 24
+    print(f'entry={entry}, event_number={event_num}, DU={du_ids_all}, GPS={event_gps_s}, LST={LST_time}', flush = True)
+
+    # 只从 ADC 树读取三路计数，保留原来的通道映射和 ADC 到 Voc 的单位换算。
+    try:
+        traces = np.stack([np.asarray(data[key]) for key in ('trace_1', 'trace_2', 'trace_3')])
+        if traces.ndim != 3 or traces.shape[1] != input_du_count or traces.shape[2] == 0:
+            raise ValueError('invalid ADC waveform shape')
+    except (TypeError, ValueError) as exc:
+        skip_reason = f'ADC 波形异常: {exc}'
+        print(f'[SKIP] event {event_num}: {skip_reason}', flush = True)
+        return None
+
+    return event_num, du_ids_all, du_nanoseconds, LST_time, *traces, du_gps_s, DU_positions_rotated
+
+#--------------------------------------------------------------------------
+
+def ADC_trace_to_Voc_time(trace_1, trace_2, trace_3):
+
+    '''
+    # 给定 3 个通道的 Vad 时域数据, 计算对应的 Voc 时域数据
+    # 输入: trace_1, trace_2, trace_3: 3 个通道的时域数据, 形状为 (N_time, 3)
+    # 输出: Voc_time: 对应的 Voc 时域数据, 形状为 (N_time, 3)
+    '''
+
+    N_time = len(trace_1) # 动态获取长度, 支持 1024 或 512.
+        
+    ADC_single_du_time = np.array([trace_1, trace_2, trace_3]).T # 形状 (N_time, 3)，每列对应一个通道的时域数据
+
+    #-----------------------------------------------------------------------
+    
+    ADC_single_du_rfft = np.fft.rfft(ADC_single_du_time, axis = 0) # 对每个通道进行实数快速傅里叶变换，得到频域数据，形状为 (N_time/2 + 1, 3)
+    
+    freqs_real_MHz = np.fft.rfftfreq(N_time, d = 2e-9) / 1e6 # 计算对应的频率点, 单位 MHz, 长度为 N_time/2 + 1
+
+    ADC_single_du_rfft[freqs_real_MHz > 120, :] = 0 # 频域滤波: 将 120 MHz 以上的频点置零, 根据实际情况调整截止频率
+
+    ADC_single_du_time_filtered = np.fft.irfft(ADC_single_du_rfft, n = N_time, axis = 0) # 对滤波后的频域数据进行逆变换，得到滤波后的时域数据，形状为 (N_time, 3)
+
+    #-----------------------------------------------------------------------
+        
+    band_mask = (freqs_real_MHz >= 30) & (freqs_real_MHz <= 250) # 频带掩码, 选取有效频率范围内的频点
+        
+    freqs_band = freqs_real_MHz[band_mask] # 选取有效频率范围内的频点, 长度根据实际数据而定, 满足 vad2voc 的输入要求
+
+    freqs_band_hz = freqs_band * 1e6 # 26-08-26 新加代码
+
+    ADC_band = ADC_single_du_rfft[band_mask, :] # 获取高精度的原始信号有效频带 (完全不经过任何降采样插值)
+
+    Voc_rfft_band = vad2voc(ADC_band, target_freq_hz = freqs_band_hz) # 直接在真实频点上一步计算 Voc
+
+    #-----------------------------------------------------------------------
+    
+    window_real = np.pad(windows.tukey(len(freqs_band) - 8, alpha = 0.5), (4, 4), mode = 'constant')
+    
+    Voc_rfft_band *= window_real[:, None]
+
+    #-----------------------------------------------------------------------
+
+    Voc_full_rfft = np.zeros_like(ADC_single_du_rfft, dtype = complex) 
+    # 必须创建一个完整的频点数组, 包括直流分量, 再把对应频点数据放上去, 才可以逆傅立叶变换
+    
+    Voc_full_rfft[band_mask, :] = Voc_rfft_band # 拼装回完整的 RFFT 数组中进行 IRFFT
+    
+    Voc_time = np.fft.irfft(Voc_full_rfft, n = N_time, axis = 0) * (109.86) # units of uV.
+
+    #-----------------------------------------------------------------------
+
+    return Voc_time, ADC_single_du_time_filtered, N_time, freqs_real_MHz, freqs_band
+
+#--------------------------------------------------------------------------
+
+def Voc_fft_real_MHz(Voc_time, freqs_real_MHz, ADC_single_du_time_filtered, time_wind):
+
+    """
+    # 给定开路电压 Voc_time, 在峰值位置加窗函数, 傅立叶变换, 只取位于 30--250 MHz频段内的数据, 输出用于电场重建.
+    """
+
+    vx_std, vy_std, vz_std = np.std(Voc_time[int(len(Voc_time) * 0.75) : , :], axis = 0) # 计算噪声标准差
+    stds_V = np.array([vx_std, vy_std, vz_std])
+
+    # 2026-09-07 新加代码
+    peak_pos = np.argmax(abs(Voc_time[0 : 300, :]), axis = 0) # 获取每个通道的峰值位置索引, 以便后续加窗使用
+
+    peaks_V = np.max(abs(Voc_time[0 : 300, :]), axis = 0) # 获取每个通道的峰值电压, 用于信号筛选和加窗判断
+
+    #----------------------------------------------------------------------
+
+    Voc_time_windows = np.zeros(Voc_time.shape) # 初始化加窗后的时域 Voc 数组, 形状与原始 Voc_time 相同
+
+    for cmp in range(3): 
+            
+        best_ch = np.argmax(peaks_V) # 确定峰值的中心基准点.
+        
+        if peaks_V[best_ch] / stds_V[best_ch] > 5:
+            
+            # if peaks_V[cmp] / stds_V[cmp] > 5: center_idx = peak_pos[cmp]
+            
+            # else: 
+            
+            center_idx = peak_pos[best_ch] # 2026-09-07 修正代码
+        
+        else: # center_idx = np.argmax(np.abs(ADC_single_du_time_filtered))
+
+            # 2026-09-07 修正代码
+            center_idx = np.argmax(np.max(np.abs(ADC_single_du_time_filtered[0 : 300, :]), axis = 1)) - 25
+        
+        
+        left_ideal, right_ideal = center_idx - time_wind, center_idx + time_wind # 计算理想窗口游标
+        
+        left_actual, right_actual = max(0, left_ideal), min(len(Voc_time), right_ideal) # 计算实际能切出的合法边界 (限制在 0 到 数组最大长度 之间)
+        
+        
+        crop_start, crop_end = left_actual - left_ideal, 2 * time_wind - (right_ideal - right_actual) # 判断合法边界到理想边界失去了多少点，从而裁剪对应的 Tukey 窗并赋值
+
+        if right_actual > left_actual: # 确保存在有效窗口切片
+            
+            Voc_time_windows[left_actual : right_actual, cmp] = Voc_time[left_actual : right_actual, cmp] * tukey_wind[crop_start : crop_end]
+
+    Voc_fft_windows = np.fft.rfft(Voc_time_windows, axis = 0) # 将加窗后的时域信号重新变回频域, 得到无瑕的 rfft 形式，提供极干净的边界供物理方程匹配
+
+    # Voc_fft_windows = np.fft.rfft(Voc_time, axis = 0)
+
+    #----------------------------------------------------------------------------------
+
+    band_mask = (freqs_real_MHz >= 30) & (freqs_real_MHz <= 250)
+
+    Voc_fft_band = Voc_fft_windows[band_mask, :]
+
+    return Voc_fft_band
+
+#--------------------------------------------------------------------------
+
+def calculate_energy_fluence_and_error(Et_rec, Ep_rec, E_inv, freqs_real_MHz, N_time):
+
+    E_rec_complex = np.zeros((len(freqs_real_MHz), 2), dtype = complex)
+
+    band_mask = (freqs_real_MHz >= 30) & (freqs_real_MHz <= 250)
+
+    E_rec_complex[band_mask, 0], E_rec_complex[band_mask, 1] = Et_rec, Ep_rec
+
+    E_rec_time = np.fft.irfft(E_rec_complex, n = N_time, axis = 0)
+
+    #----------------------------------------------------------------------
+
+    E_rec_amp = np.sqrt(E_rec_time[:, 0] ** 2 + E_rec_time[:, 1] ** 2) # 计算重建电场的振幅，供后续物理方程正演使用
+
+    # Fluence = np.sum(E_rec_amp[np.argmax(E_rec_amp) -50 : np.argmax(E_rec_amp) + 50] ** 2) # 计算重建电场的 fluence, 供后续物理方程正演使用
+    Fluence, Fluence_theta, Fluence_phi = np.sum(E_rec_amp ** 2), np.sum(E_rec_time[:, 0] ** 2), np.sum(E_rec_time[:, 1] ** 2) 
+    # 计算重建电场的 fluence，供后续物理方程正演使用, 同时分离 theta 和 phi 分量的 fluence 以供分析
+    Fluence_theta_phi = np.sum(E_rec_time[:, 0] * E_rec_time[:, 1]) # 计算 theta 和 phi 分量的 fluence 交叉项, 用于分析两者之间的相关性
+
+    transform_factor = 6.242e18 * 1e-12 * 2e-9 / 377 # 根据实际情况调整能量因子, 以使得 fluence 的单位为 eV/m^2
+
+    Fluence *= transform_factor ; Fluence_theta *= transform_factor ; Fluence_phi *= transform_factor ; Fluence_theta_phi *= transform_factor
+
+    #----------------------------------------------------------------------
+
+    invM_Ett, invM_Epp, invM_Etp = np.real(E_inv[0]), np.real(E_inv[1]), E_inv[2]
+
+    var_freq_sum = np.sum((invM_Ett ** 2 + 2 * invM_Ett * np.abs(Et_rec) ** 2) + (invM_Epp ** 2 + 2 * invM_Epp * np.abs(Ep_rec) ** 2))
+    var_freq_sum += np.sum(2 * np.abs(invM_Etp) ** 2 + 4 * np.real(invM_Etp * np.conj(Et_rec) * Ep_rec)) # 加上 Et 和 Ep 的协方差项, 以考虑两者之间的相关性
+
+    parseval_factor = 2.0 / N_time  # N = N_time 时域点数, 频段内均非DC/Nyquist频点
+    Fluence_sigma = np.sqrt(var_freq_sum) * parseval_factor * transform_factor
+    
+    Fluence_frequency = parseval_factor * np.sum(np.abs(Et_rec) ** 2 + np.abs(Ep_rec) ** 2) * transform_factor
+
+    print(f"Reconstructed E-field Fluence frequency = {Fluence_frequency:.3e} eV/m^2, time {Fluence:.3e} eV/m^2, relative error = {(Fluence_frequency / Fluence - 1.0):.3f}", flush=True)
+    print(f"Reconstructed E-field Fluence = {Fluence:.3e} eV/m^2 ± {Fluence_sigma:.3e} eV/m^2", flush=True)
+    
+    #----------------------------------------------------------------------
+
+    return E_rec_time, Fluence, Fluence_theta, Fluence_phi, Fluence_theta_phi, Fluence_sigma
+
+#-------------------------------------------------------------------------
+
+def re_calculate_Voc_from_reconstruction(LST_time, N_time, freqs_band, freqs_real_MHz, Lce_sphere, Et_rec, Ep_rec):
+
+    _, galactic_v_complex_double = gala_new((LST_time, 0), N_time)
+
+    noise_mask = freqs_band > 120.0
+
+    galactic_v_complex_double[noise_mask, :] = 0.0 # 将高于 120 MHz 的银河噪声频点置零, 以便后续重建 Voc 时不引入高频噪声
+
+
+    Voc_recalc_complex_band = np.zeros((len(freqs_band), 3), dtype = complex) # 初始化输出电压的频域容器
+    
+    for k in range(len(freqs_band)):
+        for p in range(3):
+            Voc_recalc_complex_band[k, p] = (Lce_sphere[k, 0, p] * Et_rec[k] + Lce_sphere[k, 1, p] * Ep_rec[k] + galactic_v_complex_double[k, p]) # 直接在频域下根据物理方程重建 Voc，注意这里的 galactic noise 也是频域表示, 直接乘以对应的 Lce 分量后叠加到 Voc 中, 完美保护时间相位
+
+
+    Voc_recalc_complex_real_MHz = np.zeros((len(freqs_real_MHz), 3), dtype = complex)
+
+    band_mask = (freqs_real_MHz >= 30) & (freqs_real_MHz <= 250)
+
+    Voc_recalc_complex_real_MHz[band_mask, :] = Voc_recalc_complex_band
+
+    Voc_recalc_time = np.fft.irfft(Voc_recalc_complex_real_MHz, n = N_time, axis = 0) # 将重新计算的频域电压进行 IRFFT，得到时域波形，供与原始 Voc 的时域波形进行对比
+
+    return Voc_recalc_time
+
+#--------------------------------------------------------------------------
+
+def efield_recons_from_efield_PWF(root_path, event_number_int): # 基于平面波前拟合 (PWF) 的电场重建
+
+    print("Starting E-field reconstruction using PWF from", root_path, ", event: ", int(event_number_int), flush = True)
 
     filename = os.path.splitext(os.path.basename(root_path))[0] + f"_event_{int(event_number_int)}" # 得到文件名和事件编号
-    event_dir = os.path.join(efield_rec_dir, filename)
-    if not os.path.exists(event_dir): os.makedirs(event_dir)
+
+    if not os.path.exists(efield_rec_dir + filename + '/'): os.makedirs(efield_rec_dir + filename + '/')
 
     #---------------------------------------------------------------------------
 
-    tree_kind, event_num, du_ids_all, gps_time, du_nanoseconds, trace_1, trace_2, trace_3 = \
-        _read_event_arrays(root_path, event_number_int)
+    result = read_root_file_from_path(root_path, event_number_int)
+    if result is None: return -1
 
-    # gps_time 为每 DU 三元组 [date, hhmmss, epoch] 的扁平数组；取 epoch 字段（索引 2）
-    LST_time = int(np.round(gps_to_lst(gps_time[2])[0]))
+    (event_num, triggered_du_ids, du_nanoseconds_filtered, LST_time, trace_1_filtered, trace_2_filtered, trace_3_filtered, gps_filtered, DU_positions_rotated) = result
 
-    logger.info(f"Trigger Time @ LST Time (hours): {LST_time}")
-    
-    #---------------------------------------------------------------------------
-    #---------------------------------------------------------------------------
-
-    x_position, y_position, z_position = [], [], []
-    
-    for du in du_ids_all:
-
-        x_position.append(DU_position[np.where(DU_position[:, 0] == du)[0][0], 1])
-        y_position.append(DU_position[np.where(DU_position[:, 0] == du)[0][0], 2])
-        z_position.append(DU_position[np.where(DU_position[:, 0] == du)[0][0], 3])
-
-    x_position, y_position, z_position = np.array(x_position), np.array(y_position), np.array(z_position)
-
-    DU_positions = np.stack((x_position, y_position, z_position), axis = 1) # 触发的 DU 的位置矩阵 (N x 3)
-    DU_positions_rotated = np.dot(_DU_ROTATION_MATRIX, DU_positions.T).T # 旋转坐标系以适应 GRAND 的站点布局
-
-    #---------------------------------------------------------------------------
-    #---------------------------------------------------------------------------
-
-    detector_positions_for_causal = {} # 构造 detector_positions 字典以满足函数的输入要求 (使用你当前已经提取过的坐标)
-    
-    for j, du_ in enumerate(du_ids_all): detector_positions_for_causal[str(du_)] = np.array([x_position[j], y_position[j], z_position[j]]) # 原函数内部还会自己调用一次 rotate_and_shift, 为了不发生两次旋转，我们直接传原始的未经旋转偏置的硬坐标
-    
-
-    temp_causal_file = os.path.join(efield_rec_dir, f'temp_causality_event_{event_num}.txt') # 生成一个满足 parser 语法的纯文本行并写入临时文件
-    
-    
-    match_str_list = [f"('{du_ids_all[j]}', {int(du_nanoseconds[j])})" for j in range(len(du_ids_all))] # 将 DU_id 和 nanosecond 时间戳组装成 '[('56', 15632890), ('103', 15639100), ...]' 
-    
-    match_str = ", ".join(match_str_list)
-    
-    line_to_write = f"{gps_time[2]}: [{match_str}]"  # gps_time[2] 用作标识
-    
-    with open(temp_causal_file, 'w') as tf: tf.write(line_to_write + '\n')
-
-    
-    logger.info("Executing strict causality cleaning via graph optimization...")  # 调用引用的图论清理函数（设定最少容忍 4 个探测器）
-    
-    matching_times = optimized_read_matching_times_graph(
-        file_path = temp_causal_file, 
-        detector_positions = detector_positions_for_causal, 
-        min_detectors = 4)
-
-    if os.path.exists(temp_causal_file): os.remove(temp_causal_file) # 删除临时缓存文件
-
-    
-    if len(matching_times) == 0: # 分析返回列表，应用掩码
-        
-        logger.warning(f"Event {event_num} failed strict causality check completely. Skipping.")
-        
-        return -1
-        
-    
-    valid_du_list = matching_times[0][1]
-    
-    valid_du_ids = np.array([int(item[0]) for item in valid_du_list]) # matching_times 结构为: [(gps_time, [('du_id', ns), ('du_id', ns)])]
-    
-
-    causal_mask = np.isin(du_ids_all, valid_du_ids) # 使用保留合规 DU 的掩码更新所有矩阵
-    
-    triggered_du_ids, du_nanoseconds_filtered = du_ids_all[causal_mask], du_nanoseconds[causal_mask] # 找出原阵列里保留下来的天线的索引
-    
-    trace_1_filtered, trace_2_filtered, trace_3_filtered = trace_1[causal_mask], trace_2[causal_mask], trace_3[causal_mask]
-    
-    DU_positions_rotated = DU_positions_rotated[causal_mask]
-    
     n_triggered = len(triggered_du_ids)
-    
-    if n_triggered < 4:
-        logger.warning(f"Event {event_num} has only {n_triggered} DUs after causality filter (< 4 minimum). Skipping.")
-        return -1
-    
-    logger.info(f"Passed strict causality check: {n_triggered} DUs retained: {triggered_du_ids}")
 
     #---------------------------------------------------------------------------
 
@@ -522,25 +555,24 @@ def efield_recons_from_efield_PWF(root_path, event_number_int, det_pos_path=None
         for phi0 in phiList:
             theta, phi, fval = PWF_fit(DU_positions_rotated[:, 0], DU_positions_rotated[:, 1], DU_positions_rotated[:, 2], du_nanoseconds_filtered * 1e-9, theta0, phi0)
             if fval < chi2Plane:
-                chi2Plane, rec_theta_plane, rec_phi_plane = fval / (len(triggered_du_ids) - 1), theta, phi
+                chi2Plane, rec_theta_plane, rec_phi_plane = fval, theta, phi
             
     rec_theta_plane, rec_phi_plane = 180 - rec_theta_plane, rec_phi_plane + 180
     if rec_phi_plane > 360: rec_phi_plane = rec_phi_plane - 360
 
-    logger.info(f"Best PWF fit: theta = {rec_theta_plane:.2f} deg, phi = {rec_phi_plane:.2f} deg, chi2/dof = {chi2Plane:.2e}")
+    print(f"Best PWF fit: theta = {rec_theta_plane:.2f} deg, phi = {rec_phi_plane:.2f} deg, chi2/dof = {chi2Plane:.2e}", flush = True)
 
     #---------------------------------------------------------------------------
 
     plt.figure(figsize=(8, 6)) # 绘制触发天线位置图
-    plt.scatter(-1 * DU_all_positions_rotated[:, 1], DU_all_positions_rotated[:, 0], c = 'lightgray', label = 'All DUs')
+    east, north = array_layout(gps_filtered)
+    plt.scatter(east, north, c='lightgray', s=28, zorder=0, label='Array layout')
     plt.scatter(-1 * DU_positions_rotated[:, 1], DU_positions_rotated[:, 0], c = du_nanoseconds_filtered - np.median(du_nanoseconds_filtered), label = 'Triggered DUs', s = 100, cmap = 'viridis', edgecolors = 'black')
     cbar = plt.colorbar()
     cbar.set_label('Relative Time [ns]', fontsize = 16)
     cbar.ax.tick_params(labelsize = 12)
     for j_, du_ in enumerate(triggered_du_ids): plt.text(-1 * DU_positions_rotated[j_, 1], DU_positions_rotated[j_, 0], str(du_), fontsize = 10, fontweight = 'bold', ha = 'left', va = 'bottom', color = 'black')
     plt.arrow(0, 0, -1 * 500 * np.sin(np.deg2rad(rec_theta_plane)) * np.sin(np.deg2rad(rec_phi_plane)), 500 * np.sin(np.deg2rad(rec_theta_plane)) * np.cos(np.deg2rad(rec_phi_plane)), color = 'red', width = 20, head_width = 80, head_length = 120, label = 'PWM Fit')
-    plt.xlim(-5000, 2000)
-    plt.ylim(-3000, 2000)
     plt.xlabel("West-East [m]", fontsize = 16)
     plt.ylabel("South-North [m]", fontsize = 16)
     plt.title("Triggered DUs Position", fontsize = 18)
@@ -551,399 +583,154 @@ def efield_recons_from_efield_PWF(root_path, event_number_int, det_pos_path=None
     for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
     plt.tick_params(axis='x', pad=6)
     plt.tick_params(axis='y', pad=6)
-    plt.axis('equal')
-    plt.savefig(os.path.join(event_dir, f'event_{event_num}_Triggered_DUs_Position.png'), dpi = 300, bbox_inches = 'tight')
+    # plt.savefig(os.path.join(efield_rec_dir + filename + '/', f'event_{event_num}_Triggered_DUs_Position.png'), dpi = 300, bbox_inches = 'tight')
     plt.close()
 
     #---------------------------------------------------------------------------
     #---------------------------------------------------------------------------
     #---------------------------------------------------------------------------
 
-    # 列: event_num, gps_time, LST, du_id, theta_plane, phi_plane, chi2Plane,
-    #      du_ns, pos_x, pos_y, pos_z, Fluence, Fluence_theta, Fluence_phi, Fluence_theta_phi
-    N_SAVED_COLS = 15
-    saved_data = np.zeros([n_triggered, N_SAVED_COLS])
+    saved_data = np.zeros([n_triggered, 17]) # 新增第16列: Fluence_sigma (物理传播误差, 见下方计算)
     E_rec_time_all_DUs = [] # 初始化一个列表来保存每个 DU 的重建电场时域数据
 
     for i in range(n_triggered):
+
+        #-----------------------------------------------------------------------
+
+        Voc_time, ADC_single_du_time_filtered, N_time, freqs_real_MHz, freqs_band \
+        = ADC_trace_to_Voc_time(trace_1_filtered[i], trace_2_filtered[i], trace_3_filtered[i])
         
         #-----------------------------------------------------------------------
 
-        N_time = len(trace_1_filtered[i]) # 动态获取长度, 支持 1024 或 512.
-        
-        ADC_single_du_time = np.array([trace_1_filtered[i], trace_2_filtered[i], trace_3_filtered[i]]).T # 形状 (N_time, 3)，每列对应一个通道的时域数据
+        plt.figure(figsize=(10, 4)) # 绘制时域ADC波形图
+        plt.plot(ADC_single_du_time_filtered[:, 0], color = 'red', linewidth = 1.0, label = 'Port X')
+        plt.plot(ADC_single_du_time_filtered[:, 1], color = 'green', linewidth = 1.0, label = 'Port Y')
+        plt.plot(ADC_single_du_time_filtered[:, 2], color = 'blue', linewidth = 1.0, label = 'Port Z')
+        plt.title(f"DU {triggered_du_ids[i]}: ADC Time Domain", fontsize = 18)
+        plt.xlabel("Time index (2 ns interval)", fontsize = 16)
+        plt.ylabel("ADC", fontsize = 16)
+        plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
+        plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
+        for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
+        for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
+        plt.tick_params(axis='x', pad=6)
+        plt.tick_params(axis='y', pad=6)
+        plt.legend(fontsize = 14, loc = 'upper right')
+        # plt.savefig(os.path.join(efield_rec_dir + filename + '/', f'event_{event_num}_DU_{triggered_du_ids[i]}_ADC_Traces.png'), dpi = 300, bbox_inches = 'tight')
+        plt.close()
 
         #-----------------------------------------------------------------------
-        #-----------------------------------------------------------------------
 
-        ADC_single_du_rfft = np.fft.rfft(ADC_single_du_time, axis = 0) # 对每个通道进行实数快速傅里叶变换，得到频域数据，形状为 (N_time/2 + 1, 3)
-        
-        freqs_real_MHz = np.fft.rfftfreq(N_time, d = 2e-9) / 1e6 # 计算对应的频率点, 单位 MHz, 长度为 N_time/2 + 1
+        plt.figure(figsize=(10, 4)) # 绘制时域 Voc 波形图
+        plt.plot(Voc_time[:, 0], color = 'red', linewidth = 1.0, label = 'Port X')
+        plt.plot(Voc_time[:, 1], color = 'green', linewidth = 1.0, label = 'Port Y')
+        plt.plot(Voc_time[:, 2], color = 'blue', linewidth = 1.0, label = 'Port Z')
+        plt.title(f"DU {triggered_du_ids[i]}: Voc Time Domain (After IRFFT)", fontsize = 18)
+        plt.xlabel("Time index (2 ns interval)", fontsize = 16)
+        plt.ylabel("Voltage [uV]", fontsize = 16)
+        plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
+        plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
+        for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
+        for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
+        plt.tick_params(axis='x', pad=6)
+        plt.tick_params(axis='y', pad=6)
+        plt.legend(fontsize = 14, loc = 'upper right')
+        # plt.savefig(os.path.join(efield_rec_dir + filename + '/', f'event_{event_num}_DU_{triggered_du_ids[i]}_Voc_Time_Domain.png'), dpi = 300, bbox_inches = 'tight')
+        plt.close()
 
-        ADC_single_du_rfft[freqs_real_MHz > 120, :] = 0 # 频域滤波: 将 120 MHz 以上的频点置零, 根据实际情况调整截止频率
+        #----------------------------------------------------------------------------------
 
-        ADC_single_du_time_filtered = np.fft.irfft(ADC_single_du_rfft, n = N_time, axis = 0) # 对滤波后的频域数据进行逆变换，得到滤波后的时域数据，形状为 (N_time, 3)
+        Voc_fft_band = Voc_fft_real_MHz(Voc_time, freqs_real_MHz, ADC_single_du_time_filtered, time_wind)
+
+        #--------------------------------------------------------------------------------------------------------
+
+        Lce_sphere = get_lec_grand_real_MHz(rec_theta_plane, rec_phi_plane, freqs_band)
+        # 获取对应方向的天线有效长度, 指定频率点 freqs_band.
+
+        _, galactic_v_complex_double = gala_new((LST_time, 0), N_time)
+
+        Et_rec, Ep_rec, E_inv = e_recons_real_MHz(Voc_fft_band, Lce_sphere, galactic_v_complex_double)
+
+        #--------------------------------------------------------------------------------------------------------
+
+        plt.figure(figsize=(10, 7)) # 绘制重建电场的频域图
+        plt.plot(freqs_band, np.abs(Et_rec) * 2 / N_time, 'r-', label = 'Theta component')
+        plt.plot(freqs_band, np.abs(Ep_rec) * 2 / N_time, 'b-', label = 'Phi component')
+        plt.title(f"DU {triggered_du_ids[i]}: Reconstructed E-field in Frequency Domain", fontsize = 18)
+        plt.xlabel("Frequency [MHz]", fontsize = 16)
+        plt.ylabel("Electric Field [uV/m]", fontsize = 16)
+        plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
+        plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
+        for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
+        for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
+        plt.tick_params(axis='x', pad=6)
+        plt.tick_params(axis='y', pad=6)
+        plt.legend(fontsize = 14, loc = 'upper right')
+        # plt.savefig(os.path.join(efield_rec_dir + filename + '/', f'event_{event_num}_DU_{triggered_du_ids[i]}_Efield_Reconstruction_Frequency.png'), dpi = 300, bbox_inches = 'tight')
+        plt.close()
+
+        #------------------------------------------------------------------------------------------------------------------
+
+        E_rec_time, Fluence, Fluence_theta, Fluence_phi, Fluence_theta_phi, Fluence_sigma \
+        = calculate_energy_fluence_and_error(Et_rec, Ep_rec, E_inv, freqs_real_MHz, N_time)
+
+        #---------------------------- [新增] Fluence 物理误差传播 -------------------------------------------------
+
+        plt.figure(figsize=(10, 4)) # 绘制重建电场的时域波形图
+        plt.plot(E_rec_time[:, 0], color = 'red', linewidth = 1.0, label = 'Theta component')
+        plt.plot(E_rec_time[:, 1], color = 'blue', linewidth = 1.0, label = 'Phi component')
+        # plt.plot(E_rec_amp, color = 'black', linewidth = 1.5, label = 'Total')
+        plt.title(f"DU {triggered_du_ids[i]}: Reconstructed E-field in Time Domain", fontsize = 18)
+        plt.xlabel("Time index (2 ns interval)", fontsize = 16)
+        plt.ylabel("Electric Field [uV/m]", fontsize = 16)
+        plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
+        plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
+        for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
+        for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
+        plt.tick_params(axis='x', pad=6)
+        plt.tick_params(axis='y', pad=6)
+        plt.legend(fontsize = 14, loc = 'upper right')
+        # plt.savefig(os.path.join(efield_rec_dir + filename + '/', f'event_{event_num}_DU_{triggered_du_ids[i]}_Efield_Reconstruction_Time.png'), dpi = 300, bbox_inches = 'tight')
+        plt.close()
+
+        #------------------------------------------------------------------------------------------------------------------
+
+        Voc_recalc_time = re_calculate_Voc_from_reconstruction(LST_time, N_time, freqs_band, freqs_real_MHz, Lce_sphere, Et_rec, Ep_rec)
 
 
-        if False:
-            plt.figure(figsize=(10, 4)) # 绘制时域ADC波形图
-            plt.plot(ADC_single_du_time_filtered[:, 0], color = 'red', linewidth = 1.0, label = 'Port X')
-            plt.plot(ADC_single_du_time_filtered[:, 1], color = 'green', linewidth = 1.0, label = 'Port Y')
-            plt.plot(ADC_single_du_time_filtered[:, 2], color = 'blue', linewidth = 1.0, label = 'Port Z')
-            plt.title(f"DU {triggered_du_ids[i]}: ADC Time Domain", fontsize = 18)
-            plt.xlabel("Time index (2 ns interval)", fontsize = 16)
-            plt.ylabel("ADC", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_ADC_Traces.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-        #-----------------------------------------------------------------------
-        
-        freqs_1MHz = np.arange(30, 251, 1) # 长度 221, 对应于 vad2voc.py 的频点要求.
-        
-        band_mask = (freqs_real_MHz >= 30) & (freqs_real_MHz <= 250) # 频带掩码, 选取有效频率范围内的频点
-        
-        freqs_band = freqs_real_MHz[band_mask] # 选取有效频率范围内的频点, 长度根据实际数据而定, 满足 vad2voc 的输入要求
-
-        
-        dummy_ADC_1MHz = np.ones((len(freqs_1MHz), 3), dtype = complex) # 制造一个振幅为1的“白板探针”信号
-
-        H_vad2voc_1MHz = vad2voc(dummy_ADC_1MHz) # 获取 vad2voc 在 1 MHz 频点上的系统的固有频域复数传递函数 H(f)
-
-        H_real_freq = np.zeros((len(freqs_band), 3), dtype = complex)
-        
-        ADC_1MHz_interp = np.zeros((len(freqs_1MHz), 3), dtype = complex) # 为旧绘图代码提供占位
+        fig, axs = plt.subplots(3, 1, figsize = (12, 10), sharex = True, gridspec_kw = {'hspace': 0.0})
+        ports = ['X', 'Y', 'Z']
 
         for ch in range(3):
-            # 对 vad2voc 的自身传递函数进行极坐标插值（S参数非常平滑，插值无损）
-            amp_H, phase_H = np.abs(H_vad2voc_1MHz[:, ch]), np.unwrap(np.angle(H_vad2voc_1MHz[:, ch])) # 获取振幅和相位，注意相位需要 unwrap 以避免跳变
-            interp_H_amp = interp1d(freqs_1MHz, amp_H, kind = 'cubic', fill_value = 'extrapolate')(freqs_band)
-            interp_H_phase = interp1d(freqs_1MHz, phase_H, kind = 'cubic', fill_value = 'extrapolate')(freqs_band)
-            H_real_freq[:, ch] = interp_H_amp * np.exp(1j * interp_H_phase)
-            
-            
-            amp, phase = np.abs(ADC_single_du_rfft[:, ch]), np.unwrap(np.angle(ADC_single_du_rfft[:, ch])) # 直接对原始频域数据进行极坐标插值，得到在 1 MHz 网格上的振幅和相位插值结果
-            interp_amp = interp1d(freqs_real_MHz, amp, kind = 'cubic', fill_value = 'extrapolate')
-            interp_phase = interp1d(freqs_real_MHz, phase, kind = 'cubic', fill_value = 'extrapolate')
-            ADC_1MHz_interp[:, ch] = interp_amp(freqs_1MHz) * np.exp(1j * interp_phase(freqs_1MHz))
+            ax = axs[ch]
+            ax.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
+            ax.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
+            for spine in ax.spines.values(): spine.set_linewidth(1.5)
+            for label in ax.get_xticklabels() + ax.get_yticklabels(): label.set_fontweight('bold')
+            ax.tick_params(axis='x', pad=6)
+            ax.plot(Voc_time[:, ch], 'k-', alpha = 0.8, linewidth = 1.5, label = 'Original Voc') # 原始 Voc 时域波形 (经过 IRFFT 后的结果)
+            ax.plot(Voc_recalc_time[:, ch], 'r--', linewidth = 1.5, label='Recalculated Voc') # 根据重建电场重新计算的 Voc 时域波形
+            # ax.set_ylabel(f'Voltage {ports[ch]} [uV]', fontsize = 18)
+            ax.set_ylim(1.1 * np.min(Voc_time[50 : 250, :]), 1.1 * np.max(Voc_time[50 : 250, :])) # 根据原始 Voc 的范围动态调整 y 轴范围
+            if ch == 0: 
+                ax.legend(loc='upper left', fontsize = 15)
+                # ax.set_xlim(50, 250) # 只显示峰值附近的部分时间窗口以便对比
+                ax.set_title('Voc Consistency Check', fontsize = 18)
 
-
-        if False:
-            plt.figure(figsize=(10, 7)) # 绘制频域插值检查图，比较原始频域数据和插值结果
-            plt.plot(freqs_real_MHz[band_mask], np.abs(ADC_single_du_rfft[band_mask, 0]), 'r-', alpha=0.5, label='X Original')
-            plt.plot(freqs_real_MHz[band_mask], np.abs(ADC_single_du_rfft[band_mask, 1]), 'g-', alpha=0.5, label='Y Original')
-            plt.plot(freqs_real_MHz[band_mask], np.abs(ADC_single_du_rfft[band_mask, 2]), 'b-', alpha=0.5, label='Z Original')
-            plt.plot(freqs_1MHz, np.abs(ADC_1MHz_interp[:, 0]), 'k--', label='X Interpolated')
-            plt.plot(freqs_1MHz, np.abs(ADC_1MHz_interp[:, 1]), 'm--', label='Y Interpolated')
-            plt.plot(freqs_1MHz, np.abs(ADC_1MHz_interp[:, 2]), 'c--', label='Z Interpolated')
-            plt.title(f"DU {triggered_du_ids[i]}: ADC FFT Interpolation Check", fontsize = 18)
-            plt.xlabel("Frequency [MHz]", fontsize = 16)
-            plt.ylabel("ADC", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_ADC_Interpolation_Comparison.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-        #---------------------------------------------------------------------------------------
-
-        Voc_1MHz = vad2voc(ADC_1MHz_interp) # 
-
-        # window_1mhz = windows.tukey(len(freqs_1MHz)) # 处理频谱泄露的高精度窗, 长度与 freqs_1MHz 相同, 用于保护插值后的频域数据在时域转换中的相位信息
-        window_1mhz = np.pad(windows.tukey(len(freqs_1MHz) - 4, alpha = 0.5), (2, 2), mode = 'constant')
-
-        for ch in range(3): Voc_1MHz[:, ch] = Voc_1MHz[:, ch] * window_1mhz # 直接对插值后的频域数据乘以窗函数, 保护时域转换中的相位信息, 避免时域波形的泄露和失真
-
-        ADC_band = ADC_single_du_rfft[band_mask, :] # 获取高精度的原始信号有效频带 (完全不经过任何降采样插值)
-
-        Voc_rfft_band = np.zeros_like(ADC_band, dtype = complex)
-        
-        # window_real = windows.tukey(len(freqs_band)) # 处理频谱泄露的高精度窗
-        window_real = np.pad(windows.tukey(len(freqs_band) - 8, alpha = 0.5), (4, 4), mode = 'constant')
-        
-        for ch in range(3): Voc_rfft_band[:, ch] = ADC_band[:, ch] * H_real_freq[:, ch] * window_real # 直接执行频域相乘: 原生信号 * 插值后的高精度硬件响应 * 窗函数 ！ (完美保护时间相位)
-
-
-        Voc_full_rfft = np.zeros_like(ADC_single_du_rfft, dtype = complex) 
-        
-        Voc_full_rfft[band_mask, :] = Voc_rfft_band # 拼装回完整的 RFFT 数组中进行 IRFFT
-        
-        Voc_time = np.fft.irfft(Voc_full_rfft, n = N_time, axis = 0) * (109.86) # units of uV.
-        # if i == 0: print(len(Voc_time), N_time, np.argmax(np.abs(ADC_single_du_time[:, 1])), np.argmax(np.abs(Voc_time[:, 1])), flush = True)
-
-        if False:
-            plt.figure(figsize=(10, 7))
-            plt.plot(freqs_1MHz, np.abs(Voc_1MHz[:, 0]), color = 'red', linewidth = 1.0, label = 'Port X')
-            plt.plot(freqs_1MHz, np.abs(Voc_1MHz[:, 1]), color = 'green', linewidth = 1.0, label = 'Port Y')
-            plt.plot(freqs_1MHz, np.abs(Voc_1MHz[:, 2]), color = 'blue', linewidth = 1.0, label = 'Port Z')
-            plt.plot(freqs_band, np.abs(Voc_rfft_band[:, 0]), 'r--')
-            plt.plot(freqs_band, np.abs(Voc_rfft_band[:, 1]), 'g--')
-            plt.plot(freqs_band, np.abs(Voc_rfft_band[:, 2]), 'b--')
-            plt.title(f"DU {triggered_du_ids[i]}: Voc Frequency Domain (After Interpolation)", fontsize = 18)
-            plt.xlabel("Frequency [MHz]", fontsize = 16)
-            plt.ylabel("ADC", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_Voc_Frequency_Comparison.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-
-        if False:
-            plt.figure(figsize=(10, 4)) # 绘制时域 Voc 波形图
-            plt.plot(Voc_time[:, 0], color = 'red', linewidth = 1.0, label = 'Port X')
-            plt.plot(Voc_time[:, 1], color = 'green', linewidth = 1.0, label = 'Port Y')
-            plt.plot(Voc_time[:, 2], color = 'blue', linewidth = 1.0, label = 'Port Z')
-            plt.title(f"DU {triggered_du_ids[i]}: Voc Time Domain (After IRFFT)", fontsize = 18)
-            plt.xlabel("Time index (2 ns interval)", fontsize = 16)
-            plt.ylabel("Voltage [uV]", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_Voc_Time_Domain.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-        #----------------------------------------------------------------------------------
-        #----------------------------------------------------------------------------------
-
-        vx, vy, vz = Voc_time.T # 分离三个通道的 Voc 时域数据
-
-        vx_std, vy_std, vz_std = np.std(Voc_time[int(len(Voc_time) * 0.75) : , :], axis = 0) # 计算噪声标准差
-        stds_V = np.array([vx_std, vy_std, vz_std])
-        
-        peak_pos = np.argmax(abs(Voc_time), axis = 0) # 获取每个通道的峰值位置索引, 以便后续加窗使用
-
-        peaks_V = np.max(abs(Voc_time), axis = 0) # 获取每个通道的峰值电压, 用于信号筛选和加窗判断
-        
-        # print(f"DU {triggered_du_ids[i]}: Peak Voltages of Voc = {peaks_V}, Peak positions of Voc = {peak_pos}, Noise Stds = {stds_V}", flush = True)
-        
-        #----------------------------------------------------------------------------------
-
-        trig_cmp, pos_sel = [], []
-        
-        for cmp in range(3): 
-            if peaks_V[cmp] / stds_V[cmp] > 5: # 寻找触发通道, 大于5倍噪声标准差的峰值
-                pos_sel.append(peak_pos[cmp]), trig_cmp.append(cmp) # 记录满足条件的通道索引和对应的峰值位置索引
-
-        if len(pos_sel) > 0: pos_diff, pos_sel = max(pos_sel) - min(pos_sel), np.array(pos_sel) # 计算峰值位置的最大差异
-            
-        else: pos_diff, pos_sel = 0, np.array([np.argmax(np.abs(ADC_single_du_time[:, 1]))]) # 如果没有任何通道满足条件, 以 Y 通道的峰值位置作为默认值, 并且 pos_diff 设为0以避免后续条件判断出错
-            
-        # print("Trigged channels:", trig_cmp, "Peak position difference:", pos_diff, flush = True)
-
-        #----------------------------------------------------------------------------------
-        
-        Voc_time_windows = np.zeros(Voc_time.shape) # 初始化加窗后的时域 Voc 数组, 形状与原始 Voc_time 相同
-        
-        '''
-        for cmp in range(3): # 加窗, 以满足条件的通道为主, 以 Tukey 窗保护峰值附近的 200 个采样点 (±100)，其他部分置零, 提供极干净的边界供物理方程匹配
-            
-            # if peaks_V[1] / stds_V[1] > 5: # 以 Y 通道为基准进行加窗判断
-            if peaks_V[np.argmax(peaks_V)] / stds_V[np.argmax(peaks_V)] > 5: # 以峰值电压与噪声标准差的比值最大的通道为基准进行加窗判断, 以适应不同通道可能存在的信号强度差异
-
-                if peaks_V[cmp] / stds_V[cmp] > 5: 
-                    
-                    Voc_time_windows[peak_pos[cmp] - 100 : peak_pos[cmp] + 100, cmp] = Voc_time[peak_pos[cmp] - 100 : peak_pos[cmp] + 100, cmp] * tukey_wind
-            
-                    # Voc_time_windows[peak_pos[1] - 100 : peak_pos[1] + 100, cmp] = Voc_time[peak_pos[1] - 100 : peak_pos[1] + 100, cmp] * tukey_wind
-
-                else: Voc_time_windows[peak_pos[np.argmax(peaks_V)] - 100 : peak_pos[np.argmax(peaks_V)] + 100, cmp] = Voc_time[peak_pos[np.argmax(peaks_V)] - 100 : peak_pos[np.argmax(peaks_V)] + 100, cmp] * tukey_wind
-        
-            else:
-
-                Voc_time_windows[np.argmax(np.abs(ADC_single_du_time[:, np.argmax(peaks_V)])) - 100 : np.argmax(np.abs(ADC_single_du_time[:, np.argmax(peaks_V)])) + 100, cmp] = Voc_time[np.argmax(np.abs(ADC_single_du_time[:, np.argmax(peaks_V)])) - 100 : np.argmax(np.abs(ADC_single_du_time[:, np.argmax(peaks_V)])) + 100, cmp] * tukey_wind
-        '''
-            
-        for cmp in range(3): 
-            
-            best_ch = np.argmax(peaks_V) # 确定峰值的中心基准点。若主通道达到置信度，则依据各通道自身或主通道，否则回归 ADC
-            
-            if peaks_V[best_ch] / stds_V[best_ch] > 5:
-                
-                if peaks_V[cmp] / stds_V[cmp] > 5: center_idx = peak_pos[cmp]
-                
-                else: center_idx = peak_pos[best_ch]
-            
-            else: # center_idx = np.argmax(np.abs(ADC_single_du_time))
-
-                center_idx = np.argmax(np.max(np.abs(ADC_single_du_time[0 : 300, :]), axis = 1))
-            
-            
-            left_ideal, right_ideal = center_idx - 100, center_idx + 100 # 计算理想窗口游标
-            
-            left_actual, right_actual = max(0, left_ideal), min(len(Voc_time), right_ideal) # 计算实际能切出的合法边界 (限制在 0 到 数组最大长度 之间)
-            
-            
-            crop_start, crop_end = left_actual - left_ideal, 200 - (right_ideal - right_actual) # 判断合法边界到理想边界失去了多少点，从而裁剪对应的 Tukey 窗并赋值
-            
-            if right_actual > left_actual: # 确保存在有效窗口切片
-                
-                Voc_time_windows[left_actual : right_actual, cmp] = Voc_time[left_actual : right_actual, cmp] * tukey_wind[crop_start : crop_end]
-
-        Voc_fft_windows = np.fft.rfft(Voc_time_windows, axis = 0) # 将加窗后的时域信号重新变回频域, 得到无瑕的 rfft 形式，提供极干净的边界供物理方程匹配
-
-        # Voc_fft_windows = np.fft.rfft(Voc_time, axis = 0)
-
-        #----------------------------------------------------------------------------------
-
-        Voc_fft_band_interp = np.zeros((300, 3), dtype = np.complex128) # 插值回频段网络供原版重建方程读取
-
-        for ch in range(3): # 此时信号是加过窗的, 直接把 fft 做插值给 30~250 MHz.
-            amp_ch, phase_ch = np.abs(Voc_fft_windows[:, ch]), np.unwrap(np.angle(Voc_fft_windows[:, ch])) # 获取加窗后频域数据的振幅和相位
-            interp_amp_ch = interp1d(freqs_real_MHz, amp_ch, kind = 'cubic', fill_value = 'extrapolate') # 振幅插值到 1 MHz 网格
-            interp_phase_ch = interp1d(freqs_real_MHz, phase_ch, kind = 'cubic', fill_value = 'extrapolate') # 相位插值到 1 MHz 网格
-            Voc_fft_band_interp[30 : 251, ch] = interp_amp_ch(freqs_1MHz) * np.exp(1j * interp_phase_ch(freqs_1MHz)) # 直接在 1 MHz 网格上构造插值后的频域数据，供原版重建方程读取
-
-
-        Lce_sphere = get_lec_grand(rec_theta_plane, rec_phi_plane, N, f0) # 获取对应方向的天线有效长度, Lce 不需要插值了，我们直接传原本 2000 个频点的 Lce_sphere 即可，内部会读取 [30:251]
-        # Lce_sphere = get_lec_grand(80.5, 185.9, N, f0)
-
-        [galactic_v_complex_double, galactic_v_time] = gala(LST_time, N, f0, f1, 0) # 获取银河噪声, 这里的参数需要根据实际情况调整, LST = 18 是一个示例值, Vnoise 也不需要插值，直接传 galactic_v_complex_double ，内部会读取
-        # print("Galactic noise complex spectrum:", galactic_v_complex_double[30 : 251], flush = True)
-        
-
-        Et_rec, Ep_rec, E_inv = e_recons(Voc_fft_band_interp, Lce_sphere, galactic_v_complex_double)
-
-        # print(f"Reconstructed E-field (Et, Ep) at 30 MHz: {Et_rec[0]:.2e} uV/m, {Ep_rec[0]:.2e} uV/m", flush = True)
-
-
-        if False:
-            plt.figure(figsize=(10, 7)) # 绘制重建电场的频域图
-            plt.plot(np.arange(flower, fupper), np.abs(Et_rec), 'r-', label = 'Theta component')
-            plt.plot(np.arange(flower, fupper), np.abs(Ep_rec), 'b-', label = 'Phi component')
-            plt.title(f"DU {triggered_du_ids[i]}: Reconstructed E-field in Frequency Domain", fontsize = 18)
-            plt.xlabel("Frequency [MHz]", fontsize = 16)
-            plt.ylabel("Electric Field [uV/m]", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_Efield_Reconstruction_Frequency.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-        #------------------------------------------------------------------------------------------------------------------
-
-        E_rec_complex_band = np.zeros((300, 2), dtype = complex)
-    
-        E_rec_complex_band[flower : fupper, 0], E_rec_complex_band[flower : fupper, 1] = Et_rec, Ep_rec
-
-        E_rec_time = np.fft.irfft(E_rec_complex_band, n = 500, axis = 0) # 直接对重建的频域电场进行 IRFFT，得到时域电场波形，供后续物理方程正演使用
-        # Et_rec, Ep_rec, E_rec_complex_band 频域下都为 1 MHz间隔, 逆傅立叶变换后 500 个时间点, 间隔为 2 ns.
-
-        E_rec_amp = np.sqrt(E_rec_time[:, 0] ** 2 + E_rec_time[:, 1] ** 2) # 计算重建电场的振幅，供后续物理方程正演使用
-
-        # Fluence = np.sum(E_rec_amp[np.argmax(E_rec_amp) -50 : np.argmax(E_rec_amp) + 50] ** 2) # 计算重建电场的 fluence，供后续物理方程正演使用
-        Fluence, Fluence_theta, Fluence_phi = np.sum(E_rec_amp ** 2), np.sum(E_rec_time[:, 0] ** 2), np.sum(E_rec_time[:, 1] ** 2) # 计算重建电场的 fluence，供后续物理方程正演使用, 同时分离 theta 和 phi 分量的 fluence 以供分析
-        Fluence_theta_phi = np.sum(E_rec_time[:, 0] * E_rec_time[:, 1]) # 计算 theta 和 phi 分量的 fluence 交叉项, 用于分析两者之间的相关性
-
-        Fluence *= (6.242e18 * 1e-12 * 2e-9 / 377) # 根据实际情况调整能量因子, 以使得 fluence 的单位为 eV/m^2
-        Fluence_theta *= (6.242e18 * 1e-12 * 2e-9 / 377)
-        Fluence_phi *= (6.242e18 * 1e-12 * 2e-9 / 377)
-        Fluence_theta_phi *= (6.242e18 * 1e-12 * 2e-9 / 377)
-
-        if False:
-            plt.figure(figsize=(10, 4)) # 绘制重建电场的时域波形图
-            plt.plot(E_rec_time[:, 0], color = 'red', linewidth = 1.0, label = 'Theta component')
-            plt.plot(E_rec_time[:, 1], color = 'blue', linewidth = 1.0, label = 'Phi component')
-            # plt.plot(E_rec_amp, color = 'black', linewidth = 1.5, label = 'Total')
-            plt.title(f"DU {triggered_du_ids[i]}: Reconstructed E-field in Time Domain", fontsize = 18)
-            plt.xlabel("Time index (2 ns interval)", fontsize = 16)
-            plt.ylabel("Electric Field [uV/m]", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_Efield_Reconstruction_Time.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-        #------------------------------------------------------------------------------------------------------------------
-        
-        Voc_recalc_complex_band = np.zeros((300, 3), dtype = complex) # 初始化输出电压的频域容器
-        
-        for ff in range(flower, fupper):
-            for p in range(3):
-                Voc_recalc_complex_band[ff, p] = (Lce_sphere[ff, 0, p] * E_rec_complex_band[ff, 0] + Lce_sphere[ff, 1, p] * E_rec_complex_band[ff, 1] + galactic_v_complex_double[ff, p]) # 直接在频域下根据物理方程重建 Voc，注意这里的 galactic noise 也是频域表示, 直接乘以对应的 Lce 分量后叠加到 Voc 中, 完美保护时间相位
-
-        Voc_recalc_time = np.fft.irfft(Voc_recalc_complex_band, n = 500, axis = 0) # 将重新计算的频域电压进行 IRFFT，得到时域波形，供与原始 Voc 的时域波形进行对比
-
-        if False:
-            plt.figure(figsize=(10, 4)) # 绘制重新计算的 Voc 时域波形图
-            plt.plot(Voc_recalc_time[:, 0], color = 'red', linewidth = 1.0, label = 'Port X')
-            plt.plot(Voc_recalc_time[:, 1], color = 'green', linewidth = 1.0, label = 'Port Y')
-            plt.plot(Voc_recalc_time[:, 2], color = 'blue', linewidth = 1.0, label = 'Port Z')
-            plt.title(f"DU {triggered_du_ids[i]}: Recalculated Voc from Reconstructed E-field (Time Domain)", fontsize = 18)
-            plt.xlabel("Time index (2 ns interval)", fontsize = 16)
-            plt.ylabel("Voltage [uV]", fontsize = 16)
-            plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-            plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-            for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
-            for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
-            plt.tick_params(axis='x', pad=6)
-            plt.tick_params(axis='y', pad=6)
-            plt.legend(fontsize = 14, loc = 'upper right')
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_Voc_Recalculated_Time.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
-
-        #---------------------------------------------------------------------------------
-
-        if False:
-            fig, axs = plt.subplots(3, 1, figsize = (12, 10), sharex = True, gridspec_kw = {'hspace': 0.0})
-            ports = ['X', 'Y', 'Z']
-
-            for ch in range(3):
-                ax = axs[ch]
-                ax.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
-                ax.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
-                for spine in ax.spines.values(): spine.set_linewidth(1.5)
-                for label in ax.get_xticklabels() + ax.get_yticklabels(): label.set_fontweight('bold')
-                ax.tick_params(axis='x', pad=6)
-                ax.plot(Voc_time[:, ch], 'k-', alpha = 0.8, linewidth = 1.5, label = 'Original Voc') # 原始 Voc 时域波形 (经过 IRFFT 后的结果)
-                ax.plot(Voc_recalc_time[:, ch], 'r--', linewidth = 1.5, label='Recalculated Voc') # 根据重建电场重新计算的 Voc 时域波形
-                ax.set_ylabel(f'Voltage {ports[ch]} [uV]', fontsize = 18)
-                ax.set_ylim(1.1 * np.min(Voc_time[100 : 200, :]), 1.1 * np.max(Voc_time[100 : 200, :])) # 根据原始 Voc 的范围动态调整 y 轴范围
-                if ch == 0: 
-                    ax.legend(loc='upper left', fontsize = 15)
-                    ax.set_xlim(100, 200) # 只显示峰值附近的部分时间窗口以便对比
-                    ax.set_title('Voc Consistency Check', fontsize = 18)
-
-            axs[-1].set_xlabel('Time index (2 ns interval)', fontsize = 18)
-            plt.savefig(os.path.join(event_dir, f'event_{event_num}_DU_{triggered_du_ids[i]}_Voc_Consistency_Check.png'), dpi = 300, bbox_inches = 'tight')
-            plt.close()
+        axs[-1].set_xlabel('Time index (2 ns interval)', fontsize = 18)
+        plt.savefig(os.path.join(efield_rec_dir + filename + '/', f'event_{event_num}_DU_{triggered_du_ids[i]}_Voc_Consistency_Check.png'), dpi = 300, bbox_inches = 'tight')
+        plt.close()
 
         #-------------------------------------------------------------------------------------------
         #-------------------------------------------------------------------------------------------
 
-        saved_data[i] = [event_num, gps_time[3 * i + 2], LST_time, triggered_du_ids[i], rec_theta_plane, rec_phi_plane, chi2Plane, du_nanoseconds_filtered[i], DU_positions_rotated[i, 0], DU_positions_rotated[i, 1], DU_positions_rotated[i, 2], Fluence, Fluence_theta, Fluence_phi, Fluence_theta_phi] # 保存 DU ID, 三通道峰值电压, 和重建电场的 fluence 到数组中
+        saved_data[i] = [event_num, gps_filtered[i], LST_time, triggered_du_ids[i], rec_theta_plane, rec_phi_plane, chi2Plane, du_nanoseconds_filtered[i], DU_positions_rotated[i, 0], DU_positions_rotated[i, 1], DU_positions_rotated[i, 2], Fluence, Fluence_theta, Fluence_phi, Fluence_theta_phi, Fluence_sigma, N_time] # 保存 DU ID, 三通道峰值电压, 重建电场的 fluence 及其物理误差到数组中
 
         E_rec_time_all_DUs.append(E_rec_time.copy()) # 将每个触发 DU 的重建电场时域波形保存到列表中, 供后续分析使用
 
     #---------------------------------------------------------------------------
 
-    np.savetxt(os.path.join(event_dir, f'event_{event_num}_reconstruction_results.txt'), saved_data) # 将结果保存为 文本文件, 包含每个触发 DU 的 ID, 到达时间, 位置坐标, 和重建电场的 fluence
+    np.savetxt(efield_rec_dir + filename + '/' + f'/event_{event_num}_reconstruction_results.txt', saved_data) # 将结果保存为 文本文件, 包含每个触发 DU 的 ID, 到达时间, 位置坐标, 和重建电场的 fluence
     
     #---------------------------------------------------------------------------
 
@@ -951,7 +738,7 @@ def efield_recons_from_efield_PWF(root_path, event_number_int, det_pos_path=None
 
     E_rec_time_all_DUs_2d = E_rec_time_all_DUs.reshape(E_rec_time_all_DUs.shape[0], -1) # 将 3D 数组重塑为 2D 数组, 形状为 (触发 DU 数量, 时间点数量 * E-field 分量数量)，以便保存为 CSV 文件
 
-    np.savetxt(os.path.join(event_dir, f'event_{event_num}_E_rec_time_all_DUs.txt'), E_rec_time_all_DUs_2d, delimiter = ' ', header = 'E_theta_time_0, E_phi_time_0, E_theta_time_1, E_phi_time_1, ..., E_theta_time_N, E_phi_time_N') # 将重建电场的时域波形保存为 txt 文件, 每行对应一个触发 DU, 列对应时间点和 E-field 分量
+    np.savetxt(efield_rec_dir + filename + '/' + f'/event_{event_num}_E_rec_time_all_DUs.txt', E_rec_time_all_DUs_2d, delimiter = ' ', header = 'E_theta_time_0, E_phi_time_0, E_theta_time_1, E_phi_time_1, ..., E_theta_time_N, E_phi_time_N') # 将重建电场的时域波形保存为 txt 文件, 每行对应一个触发 DU, 列对应时间点和 E-field 分量
 
     #---------------------------------------------------------------------------
 
@@ -1020,7 +807,7 @@ class SWF:
         self.y = y
         self.z = z
         self.t = t
-        
+    '''
     def chi2(self, xs, ys, zs, rc):
         """
         计算卡方值 (Chi-squared)。
@@ -1047,7 +834,13 @@ class SWF:
         fmin = (self.t * c / n_eff_mean - ts) - dr # 计算残差: (t_obs - t_emit) * c/n - distance
         chi2 = (fmin ** 2 / (6e-9 * 299792458) ** 2).sum()
         return chi2
-        
+    '''
+    def chi2(self, xs, ys, zs, rc):
+
+        positions = np.column_stack((self.x, self.y, self.z))
+
+        return atm.spherical_wave_chi2([xs, ys, zs], positions, self.t, sigma_t = 6e-9)
+    
     def __call__(self, xs, ys, zs, rc):
         """
         使类实例可调用，以便 iminuit 使用。
@@ -1056,7 +849,7 @@ class SWF:
         return chi2
 
 
-def SWF_fit(x, y, z, ant_t, x0, y0, z0):
+def SWF_fit(x, y, z, ant_t, x0, y0, z0, site_altitude = 0.0):
     """
     执行球面波前拟合。
     
@@ -1074,7 +867,7 @@ def SWF_fit(x, y, z, ant_t, x0, y0, z0):
     """
     m = iminuit.Minuit(SWF(x, y, z, ant_t), xs = x0, ys = y0, zs = z0, rc = 1)
     
-    m.limits = ([-3e5, 3e5], [-3e5, 3e5], [1e3, 5e4], [0, 1]) # 坐标限制范围
+    m.limits = ([-3e5, 3e5], [-3e5, 3e5], [1e3 + site_altitude, 5e4 + site_altitude], [0, 1]) # 坐标限制范围
     # 源坐标(x, y, z)的范围限制目前合理吗?????
 
     m.fixed = (False, False, False, True) # 固定 rc
@@ -1098,7 +891,7 @@ class ADF:
     用于定义切伦科夫辐射角分布的拟合目标函数 (chi2)。
     考虑了地磁效应修正。
     """
-    def __init__(self, x, y, z, p, xs, ys, zs, obs_altitude):
+    def __init__(self, x, y, z, p, xs, ys, zs, obs_altitude, p_sigma=None):
         """
         初始化 ADF 类。
         
@@ -1107,6 +900,8 @@ class ADF:
             p (numpy.ndarray): 观测到的信号幅度或能量通量。
             xs, ys, zs (float): 簇射源点 (Xmax) 坐标。
             obs_altitude (float): 观测站海拔高度 (米)，用于计算芯位和距离。
+            p_sigma (numpy.ndarray): 【新增】每根天线 Fluence 的物理传播误差 (来自 e_recons 协方差),
+                用作 chi2 归一化分母。若为 None, 回退到旧的经验公式 (向后兼容)。
         """
         self.x = x
         self.y = y
@@ -1116,9 +911,13 @@ class ADF:
         self.ys = ys
         self.zs = zs
         self.obs_altitude = obs_altitude
+        self.p_sigma = p_sigma
         
-        n = np.mean(aires.GetZHSEffectiveRefractionIndex(xs, ys, zs, np.mean(self.x), np.mean(self.y), np.mean(self.z))) # 计算源点到平均天线位置的有效折射率
-        self.wc = np.arccos(1 / n) # 计算切伦科夫角 (Cherenkov angle)
+        # n = np.mean(aires.GetZHSEffectiveRefractionIndex(xs, ys, zs, np.mean(self.x), np.mean(self.y), np.mean(self.z))) # 计算源点到平均天线位置的有效折射率
+        # self.wc = np.arccos(1 / n) # 计算切伦科夫角 (Cherenkov angle)
+
+        n = atm.GetZHSEffectiveRefractionIndex(xs, ys, zs, np.mean(self.x), np.mean(self.y), np.mean(self.z))
+        self.wc = np.arccos(1.0 / n)
     
         
     def chi2(self, theta, phi, dw, A, B, rc):
@@ -1146,13 +945,6 @@ class ADF:
         pos_vxB = cs.transform_to_vxB_vxvxB(pos, shower_core)
 
         xmax_vxB = cs.transform_to_vxB_vxvxB(np.array([[self.xs, self.ys, self.zs]]), shower_core) #坐标系一致的写法, 先把 Xmax 也变到 vxB, 再在同一坐标系下算几何量
-        #print("Xmax in vxB coordinates:", xmax_vxB) ; exit()
-        #r_vxB = pos_vxB - xmax_vxB # Xmax -> 天线 向量(vxB)
-        #l_ = np.linalg.norm(r_vxB, axis = 1) # 传播距离
-        #sin_omega = np.sqrt(r_vxB[:, 0] ** 2 + r_vxB[:, 1] ** 2) / l_
-        #omega = np.arcsin(np.clip(sin_omega, 0.0, 1.0)) # 每个天线与簇射轴线夹角(0 ~ pi/2)
-        
-        #l_ = np.sqrt((pos_vxB[:, 0] - self.xs) ** 2 + (pos_vxB[:, 1] - self.ys) ** 2 + (pos_vxB[:, 2] - self.zs) ** 2)
         l_ = np.sqrt((pos_vxB[:, 0] - xmax_vxB[0]) ** 2 + (pos_vxB[:, 1] - xmax_vxB[1]) ** 2 + (pos_vxB[:, 2] - xmax_vxB[2]) ** 2)
         #omega = np.arcsin(np.sqrt(pos_vxB[:, 0] ** 2 + pos_vxB[:, 1] ** 2) / l_) # 计算每个天线的视角 (viewing angle) omega
         omega = np.arcsin(np.clip(np.sqrt(pos_vxB[:, 0] ** 2 + pos_vxB[:, 1] ** 2) / np.maximum(l_, 1e-10), 0.0, 1.0)) # 数值稳定性修正, 避免输入 arcsin 的值超过 [0, 1]
@@ -1163,18 +955,8 @@ class ADF:
         alpha = np.arccos(np.dot(shower_axis, magnetic_field_vector))
         f_GeoM = 1 + B * np.sin(alpha) ** 2 * np.cos(eta)
         
-        # 距离衰减修正 (Early-Late)
-        # ant2Xmax_dis = np.dot(pos, -shower_axis)
-        # early_late = np.square((dXmax + ant2Xmax_dis) / dXmax)
-        
         ant2Xmax_dis = ((self.x - self.xs) ** 2 + (self.y - self.ys) ** 2 + (self.z - self.zs) ** 2) ** 0.5 # 天线到 Xmax 的距离
         early_late = np.square(ant2Xmax_dis / dXmax)
-
-        fluence_decay = self.p * early_late
-
-        # if len(self.x) > 50: self.wc = omega[fluence_decay == max(fluence_decay)] # 如果天线数量足够多，尝试从数据中更新切伦科夫角 wc
-        # 代码风险: 是否可能出现数组wc ????
-        if len(self.x) > 50: self.wc = omega[np.argmax(fluence_decay)]
 
         f_Cerenkov = 1 / (1 + 4 * (((np.tan(omega) / np.tan(self.wc)) ** 2 - 1) / dw) ** 2) # 切伦科夫函数模型
 
@@ -1183,56 +965,58 @@ class ADF:
         
         
         # 计算残差
-        fmin = (self.p - adf) / (0.1 * self.p + 0.01 * np.max(self.p)) # 归一化残差, 避免高振幅天线主导拟合
-        # fmin = self.p - adf
+        # 【修改】归一化分母改用 e_recons 协方差传播得到的物理 Fluence 误差 (self.p_sigma),
+        # 不再使用"10%*p + 1%*max(p)"的经验公式; 若未提供 p_sigma 则回退到旧公式 (向后兼容)。
+        denom = self.p_sigma if self.p_sigma is not None else (0.1 * self.p + 0.01 * np.max(self.p))
+        fmin = (self.p - adf) / denom
         chi2 = (fmin ** 2).sum()
         
         return chi2
-        
-    def __call__(self, theta, phi, dw, A, B, rc):
-        chi2 = self.chi2(theta, phi, dw, A, B, rc)
-        return chi2
 
+def ADF_fit_freewc(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitude, ant_p_sigma=None):
 
-def _adf_fit_impl(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitude, fix_dw=False):
-    """ADF 拟合的内部实现。fix_dw 控制是否固定 dw 参数。"""
-    m = iminuit.Minuit(
-        ADF(x, y, z, ant_p, xs, ys, zs, obs_altitude),
-        theta=theta0, phi=phi0, dw=dw0, A=A0, B=0.01, rc=1,
-    )
-    m.limits = (
-        [theta0 - 0.8, theta0 + 0.8],
-        [phi0 - 0.8, phi0 + 0.8],
-        [0.01, 5],
-        [A0 / 2, A0 * 1e3], [0, 0.01],
-        [0, 1],
-    )
-    m.fixed = (False, False, fix_dw, False, True, True)  # B 和 rc 始终固定
-    m.errordef = 1
-    m.tol = 1e-4
+    """返回原来的9个量, 再追加 wc、wc_err; 两者单位均为弧度."""
+
+    adf = ADF(x, y, z, ant_p, xs, ys, zs, obs_altitude, ant_p_sigma)
+
+    if len(ant_p) < 6: raise ValueError('自由 wc 的 ADF 拟合至少需要6个有效DU')
+
+    def chi2(theta, phi, dw, A, wc):
+        adf.wc = wc  # 每次使用当前试探的 wc，B 和 rc 仍固定。
+        return adf.chi2(theta, phi, dw, A, 0.01, 1.0)
+
+    # 大气计算值作为初值；测试范围0.05—3度，内部统一用弧度。
+    wc_limits = np.deg2rad([0.05, 3.0])
+
+    m = iminuit.Minuit(chi2, theta=theta0, phi=phi0, dw=dw0, A=A0, wc=float(np.clip(adf.wc, *wc_limits)))
+
+    m.limits = ([theta0 - 0.8, theta0 + 0.8],
+                [phi0 - 0.8, phi0 + 0.8],
+                [0.01, 5.0],
+                [A0 / 2, A0 * 1e3],
+                wc_limits)
+
+    m.errors['wc'] = np.deg2rad(0.02)
+    m.errordef, m.tol = 1, 1e-4
     m.migrad()
+
+    if not m.valid:
+        m.simplex()
+        m.migrad()
+
     m.hesse()
-    theta, theta_err = m.values["theta"], m.errors["theta"]
-    phi, phi_err = m.values["phi"], m.errors["phi"]
-    dw = m.values["dw"]
-    dw_err = 0 if fix_dw else m.errors["dw"]
-    A, A_err = m.values["A"], m.errors["A"]
-    fval = m.fval
-    return theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err
 
+    # 无效结果交给外层网格搜索跳过。
+    fval = m.fval if m.valid and m.fmin.has_posdef_covar else np.inf
 
-def ADF_fit(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitude):
-    """执行 ADF 拟合。拟合参数: theta, phi, dw, A。固定: B, rc。"""
-    return _adf_fit_impl(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitude, fix_dw=False)
-
-
-def ADF_fit_fixdw(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitude):
-    """执行固定宽度的 ADF 拟合。固定: dw, B, rc。"""
-    return _adf_fit_impl(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitude, fix_dw=True)
+    dw_err = m.errors['dw']
+    return (m.values['theta'], m.values['phi'], m.values['dw'], m.values['A'], fval,
+            m.errors['theta'], m.errors['phi'], dw_err, m.errors['A'],
+            m.values['wc'], m.errors['wc'])
 
 #--------------------------------------------------------------------------
 
-def recons_angle(x, y, z, t, p, init_input, obs_altitude):  # time given in ns
+def recons_angle(x, y, z, t, p, init_input, obs_altitude, p_sigma=None, site_altitude=0.0):  # time given in ns
     """
     联合重建簇射方向和 Xmax 位置。
     
@@ -1253,10 +1037,10 @@ def recons_angle(x, y, z, t, p, init_input, obs_altitude):  # time given in ns
     
     for x0 in xList: # 网格搜索最佳 Xmax 位置 (SWF 拟合)
         for y0 in yList:
-            for z0 in zList:
-                x_xmax, y_xmax, z_xmax, fval = SWF_fit(x, y, z, t, x0, y0, z0)
+            for z0 in zList + site_altitude:
+                x_xmax, y_xmax, z_xmax, fval = SWF_fit(x, y, z, t, x0, y0, z0, site_altitude = site_altitude)
                 if fval < chi2Sph:
-                    chi2Sph = fval / (len(x) - 1) # 归一化 chi2
+                    chi2Sph = fval
                     rec_x_xmax = x_xmax
                     rec_y_xmax = y_xmax
                     rec_z_xmax = z_xmax
@@ -1265,6 +1049,7 @@ def recons_angle(x, y, z, t, p, init_input, obs_altitude):  # time given in ns
     rec_dw, rec_A, rec_theta, rec_phi, fmin = np.inf, np.inf, np.inf, np.inf, np.inf
     rec_dw_err, rec_A_err, rec_theta_err, rec_phi_err = 0, 0, 0, 0
     
+    rec_wc, rec_wc_err = np.nan, 0.0 # 新方法: 自由拟合 wc; free_wc = False  # 原方法：由敦煌折射率确定 wc
     
     thetalist = np.linspace(zenith_ini - 0.5, zenith_ini + 0.5, 3)
     philist = np.linspace(azimuth_ini - 0.5, azimuth_ini + 0.5, 3) # 这两个参数范围是否给的太窄, 真实情况应当是 0-90, 0-360 ????
@@ -1275,7 +1060,13 @@ def recons_angle(x, y, z, t, p, init_input, obs_altitude):  # time given in ns
         for phi0 in philist:
             for dw0 in dwList:
                 for A0 in Alist:
-                    theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err = ADF_fit(x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)], rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, A0, obs_altitude)
+                    p_sigma_masked = p_sigma[~np.isnan(p)] if p_sigma is not None else None
+
+                    theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err, wc, wc_err = ADF_fit_freewc(
+                        x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)],
+                        rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, A0,
+                        obs_altitude, p_sigma_masked)
+                    
                     if fval < fmin:
                         fmin = fval
                         rec_theta = theta
@@ -1286,46 +1077,17 @@ def recons_angle(x, y, z, t, p, init_input, obs_altitude):  # time given in ns
                         rec_phi_err = phi_err
                         rec_dw_err = dw_err
                         rec_A_err = A_err
+                        rec_wc, rec_wc_err = wc, wc_err
 
-    if rec_dw > 3.499 or rec_dw < 0.101: # 如果拟合得到的 dw 超出合理范围，使用参数化公式固定 dw 重新拟合
+    if not np.isfinite(fmin): raise RuntimeError('所有ADF初值均未得到有效拟合')
 
-        dXmax = find_core(rec_x_xmax, rec_y_xmax, rec_z_xmax, rec_theta, rec_phi, obs_altitude)[3] # 计算 Xmax 到芯位的距离
-        XmaxDis_km = dXmax / 1e3
+    ndf_adf = np.count_nonzero(~np.isnan(p)) - 5
+    chi2_adf_red = fmin / ndf_adf if ndf_adf > 0 else np.nan
 
-        dw0 = 227.958137 / (176.414293 * XmaxDis_km ** 2 + 112.917133 * XmaxDis_km) + 1.351487 # dw 参数化公式
+    print(f'ADF wc = {np.rad2deg(rec_wc):.6f} ± 'f'{np.rad2deg(rec_wc_err):.6f} deg, ndf = {ndf_adf}', flush=True)
 
-        fmin_fixdw = np.inf
-
-        for theta0 in thetalist: # 网格搜索最佳方向和 ADF 参数, 固定 dw
-            for phi0 in philist:
-                for A0 in Alist:
-                    theta, phi, dw, A, fval, theta_err, phi_err, dw_err, A_err = ADF_fit_fixdw(x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)], rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, A0, obs_altitude)
-                    if fval < fmin_fixdw:
-                        fmin_fixdw = fval
-                        rec_theta = theta
-                        rec_phi = phi
-                        rec_dw = dw
-                        rec_A = A
-                        rec_theta_err = theta_err
-                        rec_phi_err = phi_err
-                        rec_A_err = A_err
-                        rec_dw_err = 0 # 固定 dw 后误差设为 0
-
-        fmin = fmin_fixdw
-
-        # rec_theta, rec_phi, rec_dw, rec_A, fmin = ADF_fit_fixdw(x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)], rec_x_xmax, rec_y_xmax, rec_z_xmax, theta0, phi0, dw0, A0, obs_altitude)
-    
-        logger.info(f"dw out of range, refit with fixed dw: {rec_dw}")
-    
-    try: # 重新调用 ADF 类计算切伦科夫角 wc，注意这里使用了拟合得到的参数
-        temp_adf = ADF(x[~np.isnan(p)], y[~np.isnan(p)], z[~np.isnan(p)], p[~np.isnan(p)], rec_x_xmax, rec_y_xmax, rec_z_xmax, obs_altitude)
-        temp_adf.chi2(rec_theta, rec_phi, rec_dw, rec_A, 0.01, 1)
-        wc_adf = temp_adf.wc
-        logger.info(f"Fitted wc: {np.asarray(wc_adf).reshape(-1)[0]}, rec_dw: {rec_dw}")
-    except Exception as e:
-        logger.warning(f"Could not calculate wc for display: {e}")
-    
-    return zenith_ini, azimuth_ini, chi2Plane, rec_x_xmax, rec_y_xmax, rec_z_xmax, chi2Sph, rec_theta, rec_phi, rec_dw, rec_A, fmin / (len(x) - 1), np.asarray(wc_adf).reshape(-1)[0], rec_theta_err, rec_phi_err, rec_dw_err, rec_A_err # wc_adf 兼容写法(标量/单元素数组都可)
+    return (zenith_ini, azimuth_ini, chi2Plane, rec_x_xmax, rec_y_xmax, rec_z_xmax, chi2Sph / (len(x) - 4),
+            rec_theta, rec_phi, rec_dw, rec_A, chi2_adf_red, rec_wc, rec_theta_err, rec_phi_err, rec_dw_err, rec_A_err, rec_wc_err)
 
 #--------------------------------------------------------------------------
 
@@ -1339,28 +1101,6 @@ def f_Che(par, omega_):
     """
 
     return par[0] / (1 + 4 * (((np.tan(omega_) / np.tan(par[1])) ** 2 - 1) / par[2]) ** 2)
-
-
-def f_che_residual(pars, w_, data):
-    """
-    计算切伦科夫拟合残差。
-    
-    参数:
-        pars (lmfit.Parameters): 拟合参数。
-        w_ (numpy.ndarray): 视角。
-        data (numpy.ndarray): 观测数据。
-    """
-    vals = pars.valuesdict()
-    amp = vals['amp']
-    w_c = vals['w_c']
-    domega = vals['domega']
-    
-    fche = amp * (1 / (1 + 4 * (((np.tan(w_) / np.tan(w_c)) ** 2 - 1) / domega) ** 2))
-    
-    fmin = fche - data
-    chi2 = (fmin ** 2).sum()
-    return chi2
-
 
 def f_adf(par, omega_, alpha_, phi_):
     """
@@ -1378,7 +1118,7 @@ def f_adf(par, omega_, alpha_, phi_):
 
 #--------------------------------------------------------------------------
 
-def che_fit_chi2(omega_, data, amp0, w_c0, domega0, fix_dw):
+def che_fit_chi2(omega_, data, amp0, w_c0, domega0):
     """
     切伦科夫函数拟合。
     
@@ -1394,15 +1134,16 @@ def che_fit_chi2(omega_, data, amp0, w_c0, domega0, fix_dw):
     
     def che_fit_predict(amp, w_c, domega):
         predicted = f_Che([amp, w_c, domega], omega_)
-        # return ((data - predicted) ** 2).sum()
-        return ((data - predicted) ** 2 / (0.1 * data + 0.01 * np.max(data)) ** 2).sum()
+        return ((data - predicted) ** 2).sum()
+        # return ((data - predicted) ** 2 / (0.1 * data + 0.01 * np.max(data)) ** 2).sum()
 
+    wc_limits = np.deg2rad([0.05, 3.0])
+    w_c0 = float(np.clip(w_c0, *wc_limits))
     initial_params = {'amp': amp0, 'w_c': w_c0, 'domega': domega0}
 
     m = iminuit.Minuit(che_fit_predict, **initial_params)
-    m.limits = [(amp0 / 10, amp0 * 1000), (1e-4, 1.0), (0.01, 5.0)]
-    if fix_dw == 1: m.fixed = (False, False, True) # 固定 dw 参数
-    else: m.fixed = (False, False, False) # 全部参数自由拟合
+    m.limits = [(amp0 / 10, amp0 * 1000), wc_limits, (0.01, 5.0)]
+    m.fixed = (False, False, False) # 全部参数自由拟合
     m.errordef = 1
     m.tol = 1e-4
     m.migrad()
@@ -1414,38 +1155,35 @@ def che_fit_chi2(omega_, data, amp0, w_c0, domega0, fix_dw):
     
     return amp_fit, w_c_fit, domega_fit, chi2, amp_err, w_c_err, domega_err
 
-
 def che_fit(omega_, data, amp0, w_c0, domega0):
 
     amp, w_c, domega, chi2_min = np.inf, np.inf, np.inf, np.inf
     amp_err, w_c_err, domega_err = 0, 0, 0
 
-    amp_list, w_c_list, domega_list = np.linspace(amp0 / 2, amp0 * 3, 5), np.linspace(1e-4, w_c0 + 0.05, 5), np.linspace(0.01, domega0 + 2.0, 5)
+    amp_list, domega_list = np.linspace(amp0 / 2, amp0 * 3, 5), np.linspace(0.01, domega0 + 2.0, 5)
+    wc_min, wc_max = np.deg2rad(0.05), np.deg2rad(3.00)
+    wc_grid = np.linspace(wc_min, wc_max, 4)
+    wc_start = float(np.clip(w_c0, wc_min, wc_max))
+    w_c_list = np.unique(np.append(wc_grid, wc_start))
 
     for amp_ in amp_list:
         for w_c_ in w_c_list:
             for domega_ in domega_list:
-                fit_results = che_fit_chi2(omega_, data, amp_, w_c_, domega_, 0) # fix_dw = 0, 全参数自由拟合
+                fit_results = che_fit_chi2(omega_, data, amp_, w_c_, domega_) # fix_dw = 0, 全参数自由拟合
                 if fit_results[3] < chi2_min:
                     amp, w_c, domega = fit_results[0], fit_results[1], fit_results[2]
                     chi2_min = fit_results[3]
                     amp_err, w_c_err, domega_err = fit_results[4], fit_results[5], fit_results[6]
 
-    # if domega > 3.499 or domega < 0.101: # 如果拟合得到的 dw 超出合理范围，使用参数化公式固定 dw 重新拟合
+    n_params = 3
 
-    #     chi2_min = np.inf
-
-    #     for amp_ in amp_list:
-    #         for w_c_ in w_c_list:
-    #             fit_results = che_fit_chi2(omega_, data, amp_, w_c_, domega0, 1) # fix_dw = 1, 固定 dw 参数
-    #             if fit_results[3] < chi2_min:
-    #                 amp, w_c = fit_results[0], fit_results[1]
-    #                 domega = fit_results[2]
-    #                 chi2_min = fit_results[3]
-
-    return amp, w_c, domega, chi2_min, amp_err, w_c_err, domega_err
+    return amp, w_c, domega, chi2_min / (len(omega_) - n_params), amp_err, w_c_err, domega_err
 
 #--------------------------------------------------------------------------
+
+def reconstruct_em_energy(E_rad_total_GeV):
+    """用 ADF 的 Geo + CE 总辐射能量（GeV）计算电磁簇射能量（EeV）。"""
+    return (E_rad_total_GeV / 0.10) ** (1.0 / 2.00) if E_rad_total_GeV > 0 else np.nan
 
 def density_and_alpha_correction(E_em_GeV, rho, alpha):
     """
@@ -1469,18 +1207,17 @@ def density_and_alpha_correction(E_em_GeV, rho, alpha):
 
 #--------------------------------------------------------------------------
 
-def energy_restruction(root_path, event_number_int, det_pos_path=None):
+def energy_restruction(root_path, event_number_int):
 
-    logger.info(f"Starting energy reconstruction using ADF from {root_path}, event: {int(event_number_int)}")
-
-    _, _, DU_all_positions_rotated = _load_du_position_for_input(root_path, det_pos_path)
+    print("Starting energy reconstruction using ADF from", root_path, ", event: ", int(event_number_int), flush = True)
 
     filename = os.path.splitext(os.path.basename(root_path))[0] + f"_event_{int(event_number_int)}" # 得到文件名和事件编号
-    event_dir = os.path.join(efield_rec_dir, filename)
+
+    filename_escaped = filename.replace("_", "-")
 
     #-------------------------------------------------------------------------------------------------
 
-    fluence_data = np.loadtxt(glob.glob(os.path.join(event_dir, '*reconstruction_results.txt'))[0])
+    fluence_data = np.loadtxt(glob.glob(os.path.join(efield_rec_dir + filename + '/', '*reconstruction_results.txt'))[0])
 
     du_ids = fluence_data[:, 3].astype(int) # 从保存的重建结果中提取天线 ID 列
 
@@ -1489,19 +1226,23 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     nanosecond_time = fluence_data[:, 7] * 1e-9 # 从保存的重建结果中提取纳秒时间列
 
     positions_x, positions_y, positions_z = fluence_data[:, 8], fluence_data[:, 9], fluence_data[:, 10] # 从保存的重建结果中提取位置坐标列
+    positions_z += SITE_ALTITUDE_M # 将天线位置的 z 坐标加上 1280 米的海拔高度, 2026-11-05 新加
 
     positions_all = np.array([positions_x, positions_y, positions_z]).T
 
     Fluence, Fluence_theta, Fluence_phi = fluence_data[:, 11], fluence_data[:, 12], fluence_data[:, 13] # 从保存的重建结果中提取 fluence 列
     Fluence_theta_phi = fluence_data[:, 14]
+    Fluence_sigma = fluence_data[:, 15] # 【新增】物理传播得到的 Fluence 误差, 用作 ADF 拟合的 chi2 归一化分母
 
     obs_altitude = np.mean(positions_z) # 使用天线位置的平均高度作为观测高度
 
+    N_time = int(fluence_data[:, 16][0]) # 从保存的重建结果中提取时间点数量
+
     #-------------------------------------------------------------------------------------------------
 
-    E_rec_time_all_DUs_data = np.loadtxt(glob.glob(os.path.join(event_dir, '*E_rec_time_all_DUs.txt'))[0])
+    E_rec_time_all_DUs_data = np.loadtxt(glob.glob(os.path.join(efield_rec_dir + filename + '/', '*E_rec_time_all_DUs.txt'))[0])
 
-    E_rec_time_sph = E_rec_time_all_DUs_data.reshape(E_rec_time_all_DUs_data.shape[0], 500, 2) # 
+    E_rec_time_sph = E_rec_time_all_DUs_data.reshape(E_rec_time_all_DUs_data.shape[0], N_time, 2) # 
 
     #-------------------------------------------------------------------------------------------------
 
@@ -1509,57 +1250,51 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
 
     rec_theta_plane, rec_phi_plane, chi2Plane, rec_x_xmax, rec_y_xmax, rec_z_xmax, \
     chi2Sph, rec_theta_sph, rec_phi_sph, rec_dw, rec_A, fmin, rec_wc, \
-    rec_theta_err, rec_phi_err, rec_dw_err, rec_A_err = \
-    recons_angle(positions_x, positions_y, positions_z, nanosecond_time, Fluence, init_input, obs_altitude)
+    rec_theta_err, rec_phi_err, rec_dw_err, rec_A_err, rec_wc_err = \
+    recons_angle(positions_x, positions_y, positions_z, nanosecond_time, Fluence, init_input, obs_altitude, Fluence_sigma, site_altitude = SITE_ALTITUDE_M)
 
 
-    logger.info(f"Reconstructed Xmax coordinates (m) and chi2: {rec_x_xmax} {rec_y_xmax} {rec_z_xmax} {chi2Sph}")
+    print("Reconstructed Xmax coordinates (m) and chi2:", rec_x_xmax, rec_y_xmax, rec_z_xmax, chi2Sph, flush = True)
 
-    logger.info(f"Reconstructed shower direction (theta, phi in degrees and errors): {rec_theta_sph} {rec_theta_err} {rec_phi_sph} {rec_phi_err}")
+    print("Reconstructed shower direction (theta, phi in degrees and errors):", rec_theta_sph, rec_theta_err, rec_phi_sph, rec_phi_err, flush = True)
 
-    logger.info(f"Reconstructed ADF parameters (A, wc, dw, fmin/DOF): {rec_A} {rec_wc} {rec_dw} {fmin}")
+    print("Reconstructed ADF parameters (A, wc, dw, fmin/DOF):", rec_A, rec_wc, rec_dw, fmin, flush = True)
 
-    logger.info(f"Reconstructed ADF parameter errors (A_err, wc_err, dw_err): {rec_A_err} 0 {rec_dw_err}")
-
-    # 返回结构化 dict 供上游函数直接使用（同时保持 print 兼容性）
-    energy_result = dict(
-        rec_x_xmax=rec_x_xmax, rec_y_xmax=rec_y_xmax, rec_z_xmax=rec_z_xmax, chi2Sph=chi2Sph,
-        rec_theta_sph=rec_theta_sph, rec_theta_err=rec_theta_err,
-        rec_phi_sph=rec_phi_sph, rec_phi_err=rec_phi_err,
-        rec_A=rec_A, rec_wc=rec_wc, rec_dw=rec_dw, chi2_per_dof=fmin,
-        rec_A_err=rec_A_err, rec_dw_err=rec_dw_err,
-    )
+    print("Reconstructed ADF parameter errors (A_err, wc_err, dw_err):", rec_A_err, rec_wc_err, rec_dw_err, flush = True)
 
     #-------------------------------------------------------------------------------------------------
 
-    # 坐标表的 z 自 2026-11-23 起已是海拔, 这里不能再补偏移 (否则 Xmax 海拔多算 ~1.28 km)
-    height = helper.get_local_altitude([rec_x_xmax, rec_y_xmax, rec_z_xmax]) # 计算重建的 Xmax 坐标对应的海拔高度
-    logger.info(f"Local altitude at reconstructed Xmax (m): {height}")
+    height = atm.get_local_altitude([rec_x_xmax, rec_y_xmax, rec_z_xmax])
+    print("Local altitude at reconstructed Xmax (m):", height, flush = True)
 
     #-------------------------------------------------------------------------------------------------
 
-    rho = atm.get_density(height, model = 1) * 1e-3 # 使用重建的 Xmax 高度计算大气密度
-    logger.info(f"Reconstructed Xmax altitude: {height}, rho at reconstructed Xmax (g/cm^3): {rho}")
+    rho = atm.get_density(height) * 1e-3  # kg/m³
+    print("Reconstructed Xmax altitude:", height, "rho at reconstructed Xmax (kg/m^3):", rho, flush = True)
 
     #-------------------------------------------------------------------------------------------------
 
     shower_axis = helper.spherical_to_cartesian(np.deg2rad(rec_theta_sph), np.deg2rad(rec_phi_sph))
-    logger.info(f"Shower axis unit vector: {shower_axis}")
+    print("Shower axis unit vector:", shower_axis, flush = True)
 
             
     alpha = np.arccos(np.dot(shower_axis, magnetic_field_vector) / (np.linalg.norm(shower_axis) * np.linalg.norm(magnetic_field_vector)))
-    logger.info(f"alpha: {alpha * 180 / np.pi}")
+    print("alpha:", alpha * 180 / np.pi, flush = True)
 
     #-------------------------------------------------------------------------------------------------
 
     corex, corey, corez, dXmax = find_core(rec_x_xmax, rec_y_xmax, rec_z_xmax, rec_theta_sph, rec_phi_sph, obs_altitude)
     shower_core = np.array([corex, corey, corez])
-    logger.info(f"Shower core: {shower_core}, dXmax: {dXmax}")
+    print("Shower core:", shower_core, "dXmax:", dXmax, flush = True)
 
 
     #-------------------------------------------------------------------------------------------------
 
-    X_grid, Y_grid = np.linspace(-5000, 2000, 400), np.linspace(-4000, 3000, 400)
+    nanosecond_time_relative = nanosecond_time - np.median(nanosecond_time) # 相对时间, 以中位数为基准
+    nanosecond_time_order = np.argsort(np.argsort(nanosecond_time_relative))  # 排名: 最早->最小, 最晚->最大
+
+
+    X_grid, Y_grid = np.linspace(-10000, 10000, 400), np.linspace(-10000, 10000, 400)
     XX_plot, YY_plot = np.meshgrid(X_grid, Y_grid)
 
     physics_Y, physics_X = -XX_plot, YY_plot # 转换为物理坐标系 (西-东, 南-北)
@@ -1571,19 +1306,23 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     omega_grid = np.arccos(np.clip(shower_axis[0] * obs_X / L_grid + shower_axis[1] * obs_Y / L_grid + shower_axis[2] * obs_Z / L_grid, -1.0, 1.0)) # 视角
 
     plt.figure(figsize = (8, 6))
-    plt.scatter(-1 * DU_all_positions_rotated[:, 1], DU_all_positions_rotated[:, 0], c = 'lightgray')
-    plt.scatter(float(-1 * corey), float(corex), c = 'red', s = 100, marker = '.', label = 'Shower Core')
-    cbar = plt.scatter(-1 * positions_y, positions_x, c = Fluence, s = 100 + ((Fluence - np.min(Fluence)) / (np.max(Fluence) - np.min(Fluence))) * 300, edgecolors = 'k', cmap = 'viridis')
+    east, north = array_layout(fluence_data[:, 1])
+    plt.scatter(east, north, c='lightgray', s=28, zorder=0)
+    # cbar = plt.scatter(-1 * positions_y, positions_x, c = Fluence, s = 100 + ((Fluence - np.min(Fluence)) / (np.max(Fluence) - np.min(Fluence))) * 300, edgecolors = 'k', cmap = 'viridis')
+    cbar = plt.scatter(-1 * positions_y, positions_x, c = Fluence, s = 50 + nanosecond_time_order / max(len(nanosecond_time_order) - 1, 1) * 350, edgecolors = 'k', cmap = 'viridis')
     cbar = plt.colorbar()
     cbar.ax.tick_params(labelsize = 12)
     cbar.set_label(r'Fluence$\rm [eV/m^2]$', fontsize = 16)
     for i in range(len(positions_x)): plt.text(-1 * positions_y[i], positions_x[i], str(int(du_ids[i])), fontsize = 10, ha = 'left', va = 'bottom', color = 'black')
     contours = plt.contour(XX_plot, YY_plot, omega_grid, levels = [rec_wc], colors = 'teal', alpha = 0.7, linewidths = 2, linestyles = '--')
+    plt.scatter(float(-1 * corey), float(corex), c = 'red', s = 100, marker = '*', label = 'Shower Core')
     plt.arrow(-1 * corey, float(corex), -500 * np.sin(np.deg2rad(rec_theta_sph)) * np.sin(np.deg2rad(rec_phi_sph)), 500 * np.sin(np.deg2rad(rec_theta_sph)) * np.cos(np.deg2rad(rec_phi_sph)), head_width = 50, head_length = 100, fc = 'red', ec = 'red')
     plt.xlabel('West-East [m]', fontsize = 16)
     plt.ylabel('South-North [m]', fontsize = 16)
-    # plt.title('Shower Core Position', fontsize = 16)
-    plt.title(f'{event_dir} \n z = {rec_theta_sph:.2f} deg, a = {rec_phi_sph:.2f} deg, chi2/dof = {fmin:.2f}', fontsize = 12)
+    plt.title(f'{filename_escaped} \n z = {rec_theta_sph:.2f} deg, a = {rec_phi_sph:.2f} deg, chi2/dof = {fmin:.2f}', fontsize = 12)
+    plt.xlim(-6000, 4000)
+    # plt.ylim(-6000, 2000)
+    plt.ylim(-5000, 5000)
     plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
     plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
     for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
@@ -1592,88 +1331,33 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     plt.tick_params(axis='y', pad=6)
     plt.legend(fontsize = 14, loc = 'lower left')
     plt.grid(True, linestyle='--', alpha=0.7)
-    plt.axis('equal')    
-    plt.xlim(-5000, 2000)
-    plt.ylim(-4000, 3000)
-    plt.savefig(os.path.join(event_dir, 'shower_core_position.png'), dpi = 300, bbox_inches = 'tight')
+    # plt.axis('equal')
+    plt.savefig(os.path.join(efield_rec_dir + filename + '/', 'shower_core_position.png'), dpi = 300, bbox_inches = 'tight')
     plt.close()
 
     #-------------------------------------------------------------------------------------------------
 
     cs = coordinatesystems.cstrafo(np.deg2rad(rec_theta_sph), np.deg2rad(rec_phi_sph), magnetic_field_vector)
-    
-    fluences_sph = np.array([Fluence_theta, Fluence_phi, np.zeros(len(Fluence_phi))]).T
-    
-    R_sph2cart = rotation_m(rec_theta_sph * np.pi / 180, rec_phi_sph * np.pi / 180)
-    
 
-    #------------------------
-
-    # e_theta_sph, e_phi_sph = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]) # 球坐标系下的单位矢量 (theta, phi)
-
-    # e_theta_cart, e_phi_cart = np.dot(e_theta_sph, R_sph2cart.T), np.dot(e_phi_sph, R_sph2cart.T) # 转换到笛卡尔坐标系下的单位矢量
-
-    # e_theta_shower, e_phi_shower = cs.transform_to_vxB_vxvxB(e_theta_cart), cs.transform_to_vxB_vxvxB(e_phi_cart) # 转换到 shower 坐标系下的单位矢量
-
-    # cos_alpha, sin_alpha = e_theta_shower[0], e_phi_shower[0] # 
-
-    '''
-    vec_theta, vec_phi = R_sph2cart[:, 0], R_sph2cart[:, 1]
-
-    p_theta = cs.transform_to_vxB_vxvxB(vec_theta, core = np.zeros(3))
-    p_phi = cs.transform_to_vxB_vxvxB(vec_phi, core = np.zeros(3))
-    '''
+    R_sph2cart = rotation_m(np.deg2rad(rec_theta_plane), np.deg2rad(rec_phi_plane))
+    e_theta_vxB, e_phi_vxB = cs.transform_to_vxB_vxvxB(R_sph2cart[:, 0]), cs.transform_to_vxB_vxvxB(R_sph2cart[:, 1])
     
-    # f_vxB_pure =  Fluence_theta * (cos_alpha ** 2) + Fluence_phi * (sin_alpha ** 2) + 2 * Fluence_theta_phi * cos_alpha * sin_alpha
-    
-    # f_vxvxB_pure = Fluence_theta * (sin_alpha ** 2) + Fluence_phi * (cos_alpha ** 2) - 2 * Fluence_theta_phi * cos_alpha * sin_alpha
-    
-    #------------------------
+    fluence_vxB = np.zeros((len(Fluence), 3))
 
-    
-    fluences_cart = np.dot(fluences_sph, R_sph2cart.T)
-    
-    fluence_vxB = np.array([cs.transform_to_vxB_vxvxB(fluence) for fluence in fluences_cart])
-    fluence_vxB = abs(fluence_vxB)
-    
-    #-------------------------------------------------------------------------------------------------
+    for cmp in range(3):
+        a, b = e_theta_vxB[cmp], e_phi_vxB[cmp]
+        fluence_vxB[:, cmp] = (a ** 2 * Fluence_theta + b ** 2 * Fluence_phi + 2 * a * b * Fluence_theta_phi)
 
     pos_vxB = cs.transform_to_vxB_vxvxB(positions_all, shower_core)
-
-    #----------------------------
-    '''
-    pos_xmax = cs.transform_to_vxB_vxvxB(np.array([[rec_x_xmax, rec_y_xmax, rec_z_xmax]]), shower_core)
-
-    obs_vxB = np.array([pos_xmax[0] - pos_vxB[:, 0], pos_xmax[1] - pos_vxB[:, 1], pos_xmax[2] - pos_vxB[:, 2]]).T
-
-    l_vxB = np.linalg.norm(obs_vxB, axis = 1)
-
-    w_vxB = np.arcsin(np.sqrt(obs_vxB[:, 0] ** 2 + obs_vxB[:, 1] ** 2) / l_vxB) # 计算每个天线在 vxB 坐标系下的视角 omega_vxB
-
-    print("Viewing angles in vxB coordinates (degrees):", w_vxB * 180 / np.pi, flush = True)
-    '''
-    #----------------------------
 
     #-------------------------------------------------------------------------------------------------
     
     ant2Xmax_dis = ((positions_x - rec_x_xmax) ** 2 + (positions_y - rec_y_xmax) ** 2 + (positions_z - rec_z_xmax) ** 2) ** 0.5
     early_late = np.square(ant2Xmax_dis / dXmax)
 
-    # print("Early-Late correction factors:", early_late, flush = True)
-    
-
-    # f_vxB, f_vxvxB = f_vxB_pure * early_late, f_vxvxB_pure * early_late
-    # f_vxB, f_vxvxB = fluence_vxB[:, 0] * early_late, fluence_vxB[:, 1] * early_late
+    f_vxB, f_vxvxB = fluence_vxB[:, 0] * early_late, fluence_vxB[:, 1] * early_late
     phi = helper.get_normalized_angle(np.arctan2(pos_vxB[:, 1], pos_vxB[:, 0]))
     vxB_axis = np.abs(np.sin(phi)) < np.abs(np.sin(10 * np.pi / 180)) # 定义一个小范围来判断是否接近 vxB 轴线, 避免数值问题
-    # f_tot = np.sum(fluence_vxB, axis = -1) * early_late
-    # f_tot = f_vxB + f_vxvxB
-
-    # print("phi (degrees):", phi * 180 / np.pi, flush = True)
-    # print("f_vxB:", f_vxB, flush = True)
-    # print("f_vxvxB:", f_vxvxB, flush = True)
-    # print("Total fluence (f_tot):", f_tot, flush = True)
-
 
     #-------------------------------------------------------------------------------------------------
 
@@ -1692,45 +1376,43 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
 
         E_vxB_t, E_vxvxB_t = E_shower_t[:, 0], E_shower_t[:, 1]
 
+        #--------------------------------------------------------------------------------------------------------------------
 
-        peak_vB_voltage[ant], peak_vvB_voltage[ant] = E_vxB_t[np.argmax(np.sqrt(E_vxB_t ** 2 + E_vxvxB_t ** 2))], E_vxvxB_t[np.argmax(np.sqrt(E_vxB_t ** 2 + E_vxvxB_t ** 2))]
+        env_vxB, env_vxvxB = np.abs(hilbert(E_vxB_t)), np.abs(hilbert(E_vxvxB_t)) # Hilbert envelope of each component
 
+        env_tot = np.sqrt(env_vxB ** 2 + env_vxvxB ** 2) # Total envelope
+
+        t_peak, half = np.argmax(env_tot), np.max(env_tot) / 2.0
+
+        left = np.where(env_tot[:t_peak] < half)[0]
+        t_start = left[-1] + 1 if len(left) > 0 else 0
+
+        right = np.where(env_tot[t_peak:] < half)[0]
+        t_end = t_peak + right[0] if len(right) > 0 else len(env_tot)
+
+        # peak_vB_voltage[ant], peak_vvB_voltage[ant] = np.mean(E_vxB_t[t_start : t_end]), np.mean(E_vxvxB_t[t_start : t_end])
+
+        peak_vB_voltage[ant], peak_vvB_voltage[ant] = E_vxB_t[np.argmax(env_tot)], E_vxvxB_t[np.argmax(env_tot)]
+
+        #--------------------------------------------------------------------------------------------------------------------
+        
         phi_iter = phi[ant]
-        denom = np.abs(np.sin(phi_iter)) if np.abs(np.sin(phi_iter)) >= 1e-4 else 1e-4 * np.sign(np.sin(phi_iter)) + 1e-12 # 避免除以零
+        # denom = np.abs(np.sin(phi_iter)) if np.abs(np.sin(phi_iter)) >= 1e-4 else 1e-4 * np.sign(np.sin(phi_iter)) + 1e-12 # 避免除以零
+        denom = np.sin(phi_iter) if np.abs(np.sin(phi_iter)) >= 1e-4 else np.copysign(1e-4, np.sin(phi_iter)) # 避免除以零
         cot_phi = np.cos(phi_iter) / denom
 
         E_geo_t = E_vxB_t - E_vxvxB_t * cot_phi
 
-        f_geo_pos[ant] = np.sum(E_geo_t ** 2) * early_late[ant] * (6.242e18 * 1e-12 * 2e-9 / 377) # 这里的地磁修正公式在 vxB_axis 区域会出现除以 sin(phi) 的问题，使用 cot_phi 来避免，同时整个表达式在 vxB_axis 区域被设置为 0
+        # f_geo_pos[ant] = np.sum(E_geo_t ** 2) * early_late[ant] * (6.242e18 * 1e-12 * 2e-9 / 377) # 这里的地磁修正公式在 vxB_axis 区域会出现除以 sin(phi) 的问题，使用 cot_phi 来避免，同时整个表达式在 vxB_axis 区域被设置为 0
 
         # print(np.sum(E_vxB_t ** 2) * early_late[ant] * (6.242e18 * 1e-12 * 2e-9 / 377), np.sum(E_vxvxB_t ** 2) * early_late[ant] * (6.242e18 * 1e-12 * 2e-9 / 377), flush = True)
 
-    #-------------------------------------------------------------------------------------------------
+    #------------------------- 计算视角 omega -----------------------------------------------
 
-    # f_geo_pos = np.zeros_like(f_vxB)
-    
-    # f_geo_pos[~vxB_axis] = np.square(np.sqrt(f_vxB[~vxB_axis]) - (np.cos(phi[~vxB_axis]) / np.abs(np.sin(phi[~vxB_axis]))) * np.sqrt(f_vxvxB[~vxB_axis]))
-    # f_geo_pos = (lambda m: np.where(m, np.square(np.sqrt(np.clip(f_vxB, 0.0, None)) - (np.cos(phi) / np.maximum(np.abs(np.sin(phi)), 1e-6)) * np.sqrt(np.clip(f_vxvxB, 0.0, None))), 0.0))(~vxB_axis)
+    f_geo_pos = (lambda m: np.where(m, np.square(np.sqrt(np.clip(f_vxB, 0.0, None)) - (np.cos(phi) / np.maximum(np.abs(np.sin(phi)), 1e-6)) * np.sqrt(np.clip(f_vxvxB, 0.0, None))), 0.0))(~vxB_axis)
     # 这里的地磁修正公式在 vxB_axis 区域会出现除以 sin(phi) 的问题，使用 np.maximum 来避免除以零，同时 np.clip 来确保 sqrt 的输入非负，整个表达式在 vxB_axis 区域被设置为 0
 
-    # print("Geometric correction factors (f_geo_pos):", f_geo_pos, flush = True)
-    # print(phi, flush = True)
-
-    #------------------------- 计算视角 omega -----------------------------------------------
-    
-    obs = np.array([rec_x_xmax - positions_x, rec_y_xmax - positions_y, rec_z_xmax - positions_z])
-    l = np.sqrt((positions_x - rec_x_xmax) ** 2 + (positions_y - rec_y_xmax) ** 2 + (positions_z - rec_z_xmax) ** 2)
-
-    u_ant = obs / l
-    # w = np.arccos(np.clip(np.dot(shower_axis, u_ant), -1.0 + 1e-10, 1.0 - 1e-10)) # 计算每个天线与簇射轴的夹角 omega，并进行数值稳定性处理以避免 arccos 输入超出 [-1, 1]
-    w = np.arccos(np.dot(shower_axis, u_ant))
-    # omega_c = w[np.argmax(f_geo_pos)]
-    omega_c = float(np.median((lambda m: w[m][np.argsort(f_geo_pos[m])[-max(3, int(0.1 * np.sum(m))):]])(~vxB_axis))) # 取 f_geo_pos 最大的几个点对应的 omega 的中位数作为切伦科夫角, 避免单点异常
-
-
-    # print("Viewing angles (omega in degrees):", w * 180 / np.pi, flush = True)
-    # print("omega_c (rad):", omega_c, flush = True)
-
+    #----------------------------------------------------------------------------------------
     #-------------------------------------------------------------------------------------------------
 
     angle_meas = np.arctan2(peak_vvB_voltage, peak_vB_voltage) * 180 / np.pi
@@ -1748,10 +1430,20 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     print("Mean difference (degrees):", mean_delta_angle, "Median difference (degrees):", median_delta_angle, flush=True)
 
     #-------------------------------------------------------------------------------------------------
+    #-------------------------------------------------------------------------------------------------
+    
+    '''
+    #------排除指定 DU(测试用，注释掉则显示全部)--------------------------------------
+    _exclude_du = {1046, 1054, 1065, 1074}
+    _show_du = np.array([d not in _exclude_du for d in du_ids])
 
-    plt.figure(figsize=(10, 8))
+    du_ids, pos_vxB, angle_meas, delta_angle = du_ids[_show_du], pos_vxB[_show_du], angle_meas[_show_du], delta_angle[_show_du]
+    #-------<<<>>>---------------------------------------------------------------
+    '''
+    
+    plt.figure(figsize=(9, 9))
     plt.scatter(pos_vxB[:, 0], pos_vxB[:, 1], c = 'blue', s = 50, alpha = 0.8)
-    for i in range(len(positions_x)): 
+    for i in range(len(du_ids)): 
         
         if i == 0: 
             plt.arrow(pos_vxB[i, 0], pos_vxB[i, 1], -200, 0, head_width = 5, head_length = 20, fc = 'red', ec = 'red', label = 'Geomagnetic')
@@ -1780,7 +1472,7 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
         plt.text(pos_vxB[i, 0] - 150, pos_vxB[i, 1] + 40, rf"{du_ids[i]},$\Delta\beta$={delta_angle[i]:.1f}deg", fontsize = 12, color = 'black')
     
     # plt.scatter(0, 0, c = 'black', s = 150, marker = '+')
-    plt.title(f'{event_dir} \n z = {rec_theta_sph:.2f} deg, a = {rec_phi_sph:.2f} deg, chi2/dof = {fmin:.2f}', fontsize = 12)
+    plt.title(f'{filename_escaped} \n z = {rec_theta_sph:.2f} deg, a = {rec_phi_sph:.2f} deg, chi2/dof = {fmin:.2f}', fontsize = 12)
     plt.xlabel(r'$\hat{v} \times \hat{B}$ [m]', fontsize = 20)
     plt.ylabel(r'$\hat{v} \times (\hat{v} \times \hat{B})$ [m]', fontsize = 20)
     plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
@@ -1789,160 +1481,121 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     for label in plt.gca().get_xticklabels() + plt.gca().get_yticklabels(): label.set_fontweight('bold')
     plt.tick_params(axis='x', pad=6)
     plt.legend(fontsize = 12, loc = 'best')
+    x_axis_center = (pos_vxB[:, 0].max() + pos_vxB[:, 0].min()) / 2 # 计算数据在 vxB 平面上的中心位置
+    y_axis_center = (pos_vxB[:, 1].max() + pos_vxB[:, 1].min()) / 2
+    half_range = max(pos_vxB[:, 0].max() - pos_vxB[:, 0].min(), pos_vxB[:, 1].max() - pos_vxB[:, 1].min()) / 2 # 取 x 和 y 跨度的最大值，确保两轴范围一致
+    margin = half_range * 0.15 # 加上 10~20% 边距，让箭头不贴边
+    plt.xlim(x_axis_center - half_range - margin, x_axis_center + half_range + margin)
+    plt.ylim(y_axis_center - half_range - margin, y_axis_center + half_range + margin)
+    # plt.axis("square")
     plt.axis("equal")
-    plt.savefig(os.path.join(event_dir, 'polarization_map_shower_plane.png'), dpi=300, bbox_inches='tight')
+    plt.savefig(os.path.join(efield_rec_dir, filename, 'polarization_map_shower_plane.png'), dpi=300, bbox_inches='tight')
     plt.close()
     
     #--------------------------------------------------------------------------------------------------
 
-    '''
-    dX = positions_all - np.array([rec_x_xmax, rec_y_xmax, rec_z_xmax]).T
+    obs = np.array([rec_x_xmax - positions_x, rec_y_xmax - positions_y, rec_z_xmax - positions_z])
+    l = np.sqrt((positions_x - rec_x_xmax) ** 2 + (positions_y - rec_y_xmax) ** 2 + (positions_z - rec_z_xmax) ** 2)
 
-    l_ant = np.linalg.norm(dX, axis = 1)
-
-    shower_axis_unit = np.array([-np.sin(np.deg2rad(rec_theta_sph)) * np.cos(np.deg2rad(rec_phi_sph)),
-                                 -np.sin(np.deg2rad(rec_theta_sph)) * np.sin(np.deg2rad(rec_phi_sph)),
-                                 -np.cos(np.deg2rad(rec_theta_sph))])
-
-    w_ant = np.dot(shower_axis_unit, dX.T) / l_ant
-
-    print("Alternative viewing angles (w_ant in degrees):", np.arccos(w_ant) * 180 / np.pi, flush = True)
-    '''
-    #-------------------------------------------------------------------------------------------------
-
-    XmaxDis_km = dXmax / 1e3
-    dw = 227.958137 / (176.414293 * XmaxDis_km ** 2 + 112.917133 * XmaxDis_km) + 1.351487 # dw 经验参数化公式
-
-    # paras = create_params(amp = max(f_geo_pos), w_c = dict(value = omega_c, vary = True), domega = dict(value = dw, vary = True))
-
-    # paras = create_params(amp = dict(value = max(f_geo_pos), min = max(f_geo_pos) / 100, max = max(f_geo_pos) * 100, vary = True), 
-    #                      w_c = dict(value = omega_c, min = 1e-4, max = 1.0, vary = True), 
-    #                      domega = dict(value = dw, min = 0.01, max = 20, vary = True))
-
+    u_ant = obs / l
+    w = np.arccos(np.clip(np.dot(shower_axis, u_ant), -1.0, 1.0))
+    
     #---------------------- 拟合切伦科夫分布 ---------------------------------------------------
     
-    omega_c = rec_wc # 使用 ADF 重建得到的切伦科夫角作为初始值，避免拟合陷入局部最小值
-    chi2_che = che_fit(w[~vxB_axis], f_geo_pos[~vxB_axis], max(f_geo_pos), omega_c, dw)
+    omega_c, dw = rec_wc, rec_dw # 使用 ADF 重建得到的结果作为初始值，避免拟合陷入局部最小值
+    
+    if int(np.count_nonzero(~vxB_axis)) >=4: chi2_che = che_fit(w[~vxB_axis], f_geo_pos[~vxB_axis], max(f_geo_pos[~vxB_axis]), omega_c, dw)
+    else: chi2_che = np.zeros(7)
 
     f_che_pars = np.array([chi2_che[0], chi2_che[1], chi2_che[2]])
 
     chi2_che_err = np.array([chi2_che[4], chi2_che[5], chi2_che[6]])
 
-    logger.info(f"Initial Che parameters: {f_che_pars}, with errors: {chi2_che_err}, Chi2/dof: {chi2_che[3] / (len(w[~vxB_axis]) - 1)}")
-
-    logger.info(f"Asymmetric ADF parameters: {rec_A:.5e} {rec_wc} {rec_dw}")
+    print("Initial Che parameters:", f_che_pars, "with errors:", chi2_che_err, "Chi2/dof", chi2_che[3], flush = True)
 
     #---------------------- 计算辐射能量 ------------------------------------------------------
-    #----------------------------------------------------------------------------------------
     
-    e_rad_geo_fit = integrate.quad(lambda omega: omega * f_Che(f_che_pars, omega), 0, 0.1)[0] # 积分计算地磁辐射能量
+    def compute_radiation_energy(amp, wc, dw, control):
 
-    factor = 1 # 0.5e-9 / 377 * (1e-6) ** 2 * 6.241509e18 # Unit conversion factor
+        if control == "ldf":
+            integral = integrate.quad(lambda omega: omega * f_Che([amp, wc, dw], omega), 0, 0.1,
+                                      points = [wc] if 0 < wc < 0.1 else None, epsabs = 0, epsrel = 1e-8)[0]
 
-    E_rad_GeV = e_rad_geo_fit * factor * 2 * np.pi * dXmax ** 2
-    logger.info(f"Reconstructed E_rad (GeV): {E_rad_GeV / 1e9}")
+            return 2 * np.pi * dXmax ** 2 * integral / 1e9 # fluence：eV/m²；乘面积后为 eV，再转换为 GeV。
 
-    correction_E_geo = density_and_alpha_correction(E_rad_GeV, rho, alpha)
-    logger.info(f"Density and alpha corrected E_geo (GeV): {correction_E_geo / 1e9}")
-    
-    #----------------------------------------------------------------------------------------
+        if control == "adf":
+            integral = integrate.dblquad(lambda omega, phi: omega * f_adf([amp, wc, dw], omega, alpha, phi),
+                                         0, 2 * np.pi, lambda phi: 0, lambda phi: 0.1, epsabs = 0, epsrel = 1e-8)[0]
 
-    def compute_energy_che(a, w, d):
+            return dXmax ** 2 * integral / 1e9 # 方位角已经积分，乘距离平方后将 eV 转为 GeV。
 
-        e_rad = integrate.quad(lambda omega: omega * f_Che([a, w, d], omega), 0, 0.1)[0]
+    # 第 0 行：纯地磁 LDF 参数；第 1 行：总电场 fluence 的 ADF 参数。
+    adf_pars = np.array([rec_A, rec_wc, rec_dw], dtype = float)
+    energy_pars = np.array([f_che_pars, adf_pars], dtype = float)
 
-        e_rad_GeV = e_rad * factor * 2 * np.pi * dXmax ** 2
+    # energy_pars_err = np.array([chi2_che_err, [rec_A_err, 0.0, rec_dw_err]], dtype = float) # ADF 没有输出 wc 的误差，因此目前不传播这一项。
+    energy_pars_err = np.array([chi2_che_err, [rec_A_err, rec_wc_err, rec_dw_err]], dtype = float)  # 延续目前按参数独立处理的误差近似。
 
-        e_rad_GeV_corrected = density_and_alpha_correction(e_rad_GeV, rho, alpha)
+    energy_GeV, energy_err_GeV = np.zeros(2), np.zeros(2)
+    energy_functions = ["ldf", "adf"]
 
-        return np.array([e_rad_GeV / 1e9, e_rad_GeV_corrected / 1e9, (e_rad_GeV_corrected / 1e9 / 0.07) ** (1 / 2.03)]) # 
 
-    E_che_EeV_center = compute_energy_che(*f_che_pars)
+    for method in range(2):
 
-    dEamp = (compute_energy_che(f_che_pars[0] + chi2_che_err[0], f_che_pars[1], f_che_pars[2]) - compute_energy_che(f_che_pars[0] - chi2_che_err[0], f_che_pars[1], f_che_pars[2])) / 2
+        if method == 0 and int(np.count_nonzero(~vxB_axis)) < 4: continue
 
-    dEwc = (compute_energy_che(f_che_pars[0], f_che_pars[1] + chi2_che_err[1], f_che_pars[2]) - compute_energy_che(f_che_pars[0], f_che_pars[1] - chi2_che_err[1], f_che_pars[2])) / 2
+        pars, funcs = energy_pars[method], energy_functions[method]
+        energy_GeV[method] = compute_radiation_energy(*pars, funcs)
+        energy_changes = np.zeros(3)
 
-    dEdw = (compute_energy_che(f_che_pars[0], f_che_pars[1], f_che_pars[2] + chi2_che_err[2]) - compute_energy_che(f_che_pars[0], f_che_pars[1], f_che_pars[2] - chi2_che_err[2])) / 2
+        for j in range(3):
 
-    for energy_list in range(3):
-        
-        E_che_EeV_err = np.sqrt(dEamp[energy_list] ** 2 + dEwc[energy_list] ** 2 + dEdw[energy_list] ** 2)
+            sigma = energy_pars_err[method, j]
+            if sigma == 0: continue
 
-        logger.info(f"Reconstructed E_em (EeV) from Cherenkov fit: {float(E_che_EeV_center[energy_list]):.2f} ± {float(E_che_EeV_err):.2f} EeV")
+            # 小步长计算数值导数，再乘参数误差，进行一阶误差传播。
+            step = 1e-4 * abs(pars[j])
 
-    #----------------------------------------------------------------------------------------
-    
-    adf_pars = np.array([rec_A, rec_wc, rec_dw])
+            pars_plus, pars_minus = pars.copy(), pars.copy()
+            pars_plus[j] += step
+            pars_minus[j] -= step
 
-    def integrand(omega, phi): return omega * f_adf(adf_pars, omega, alpha, phi)
+            derivative = (compute_radiation_energy(*pars_plus, control = funcs) - compute_radiation_energy(*pars_minus, control = funcs)) / (2 * step)
 
-    E_em_all_two, error = integrate.dblquad(integrand, 
-                                            0, 2 * np.pi,  # Outer limits (phi): 0 to 2 * pi (360 degrees)
-                                            lambda phi: 0, lambda phi: 0.1  # Inner limits (omega): 0 to 0.1 rad
-                                            )
+            energy_changes[j] = derivative * sigma
 
-    E_em_GeV_two = E_em_all_two * factor * dXmax ** 2
-    
-    logger.info(f"Reconstructed E_em (GeV) from asymmetric ADF: {E_em_GeV_two / 1e9}")
+        # 暂按参数独立处理，合并各参数产生的能量误差。
+        energy_err_GeV[method] = np.sqrt(np.sum(energy_changes ** 2))
 
-    E_em_corrected_two = density_and_alpha_correction(E_em_GeV_two, rho, alpha)
+    E_rad_geo_GeV, E_rad_total_GeV = energy_GeV
+    E_rad_geo_err_GeV, E_rad_total_err_GeV = energy_err_GeV
 
-    logger.info(f"Density and alpha corrected E_em (GeV) from asymmetric ADF: {E_em_corrected_two / 1e9}")
-    
-    #----------------------------------------------------------------------------------------
-    
-    def compute_energy_adf(A, wc, dw):
-
-        adf_pars = np.array([A, wc, dw])
-
-        def integrand(omega, phi): return omega * f_adf(adf_pars, omega, alpha, phi)
-
-        e_rad_all, _ = integrate.dblquad(integrand, 
-                                            0, 2 * np.pi,  # Outer limits (phi): 0 to 2 * pi (360 degrees)
-                                            lambda phi: 0, lambda phi: 0.1  # Inner limits (omega): 0 to 0.1 rad
-                                            )
-
-        e_rad_GeV = e_rad_all * factor * dXmax ** 2
-
-        e_rad_GeV_corrected = density_and_alpha_correction(e_rad_GeV, rho, alpha)
-
-        return np.array([e_rad_GeV / 1e9, e_rad_GeV_corrected / 1e9, (e_rad_GeV_corrected / 1e9 / 0.08) ** (1 / 1.91)]) #
-    
-    E_cent_adf = compute_energy_adf(*adf_pars)
-    
-    dE_A_adf = (compute_energy_adf(adf_pars[0] + rec_A_err, adf_pars[1], adf_pars[2]) - compute_energy_adf(adf_pars[0] - rec_A_err, adf_pars[1], adf_pars[2])) / 2
-    
-    dE_dw_adf = (compute_energy_adf(adf_pars[0], adf_pars[1], adf_pars[2] + rec_dw_err) - compute_energy_adf(adf_pars[0], adf_pars[1], adf_pars[2] - rec_dw_err)) / 2
-
-    for energy_list in range(3):
-
-        E_adf_EeV_err = np.sqrt(dE_A_adf[energy_list] ** 2 + dE_dw_adf[energy_list] ** 2)
-
-        logger.info(f"Reconstructed E_em (EeV) from asymmetric ADF: {float(E_cent_adf[energy_list]):.2f} ± {float(E_adf_EeV_err):.2f} EeV")
+    print(f'纯地磁辐射能量: {E_rad_geo_GeV:.6e} ± 'f'{E_rad_geo_err_GeV:.6e} GeV', flush = True)
+    print(f'总辐射能量（地磁与电荷过剩）: {E_rad_total_GeV:.6e} ± 'f'{E_rad_total_err_GeV:.6e} GeV', flush = True)
 
     #------------------------------------------------------------------------------------------------
-    '''
-    E_constructed_EeV = (correction_E_geo / 1e9 / 0.07) ** (1 / 2.03)
 
-    print("Constructed E_em (EeV) from corrected E_geo:", E_constructed_EeV, flush = True)
-
-
-    E_constructed_EeV_two = (E_em_corrected_two / 1e9 / 0.08) ** (1 / 1.91)
-
-    print("Constructed E_em (EeV) from corrected E_em with asymmetric ADF:", E_constructed_EeV_two, flush = True)
-    '''
+    E_rec_EeV = reconstruct_em_energy(E_rad_total_GeV)
+    print(f'重建电磁簇射能量: {E_rec_EeV:.6e} EeV', flush = True)
+    
+    #------------------------------------------------------------------------------------------------
     #------------------------------ 绘制切伦科夫拟合结果 ------------------------------------------------
+
+    # print("energy flux:", Fluence * early_late, flush = True)
+    # print("energy flux error:", Fluence_sigma * early_late, flush = True)
 
     plt.figure(figsize = (8, 6))
 
     w_line = np.linspace(0, 0.1, 200)
-    f_che_line, f_che_line_as = f_Che(f_che_pars, w_line), f_Che(adf_pars, w_line) # 这里的 phi 参数对拟合曲线影响较小，暂时固定为 0 来展示 ADF 曲线
+    f_che_line_as = f_Che(adf_pars, w_line) # 这里的 phi 参数对拟合曲线影响较小，暂时固定为 0 来展示 ADF 曲线
+    # f_che_line = f_Che(f_che_pars, w_line)
 
     # plt.plot(w_line * 180 / np.pi, f_che_line, color = 'blue', label = 'Fitted distribution')
     # plt.scatter(w[~vxB_axis] * 180 / np.pi, f_geo_pos[~vxB_axis], color = 'blue', label = 'Data points')
     plt.plot(w_line * 180 / np.pi, f_che_line_as, color = 'red')#, label = 'Asymmetric ADF function')
-    plt.errorbar(w * 180 / np.pi, Fluence * early_late, yerr = Fluence * early_late * 0.1 + 0.01 * np.max(Fluence * early_late), fmt = 's', color = 'red')
+    plt.errorbar(w * 180 / np.pi, Fluence * early_late, yerr = Fluence_sigma * early_late, fmt = 's', color = 'red')
+    # plt.errorbar(w * 180 / np.pi, Fluence * early_late, yerr = 0.1 * Fluence * early_late + 0.01 * np.max(Fluence * early_late), fmt = 's',  color = 'red')
+    for j_, du_ in enumerate(du_ids): plt.text(w[j_] * 180 / np.pi, Fluence[j_] * early_late[j_], f'DU{int(du_)}', fontsize=8, color='gray', alpha=0.8, ha='left', va='bottom')
     # plt.errorbar(w[~vxB_axis] * 180 / np.pi, f_geo_pos[~vxB_axis], yerr = f_geo_pos[~vxB_axis] * 0.1 + 0.01 * np.max(f_geo_pos[~vxB_axis]), fmt = 'o', color = 'blue', label = 'Data points')
     # plt.errorbar(w[~vxB_axis] * 180 / np.pi, f_geo_pos[~vxB_axis], yerr = np.sqrt(f_geo_pos[~vxB_axis]), fmt = 'o', color = 'blue', label = 'Data points')
     # plt.axvline(x = f_che_pars[1] * 180 / np.pi, color = 'blue', linestyle = '--', label = f'Cherenkov angle: {f_che_pars[1] * 180 / np.pi:.2f} deg')
@@ -1950,7 +1603,7 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     plt.xlabel(r'$\omega$ [deg]', fontsize = 16)
     plt.ylabel(r'Fluence [$\rm eV/m^2$]', fontsize = 16)
     # plt.title('Cherenkov Angle Distribution', fontsize = 18)
-    plt.title(f'{event_dir} \n z = {rec_theta_sph:.2f} deg, a = {rec_phi_sph:.2f} deg, chi2/dof = {fmin:.2f}', fontsize = 12)
+    plt.title(f'{filename_escaped} \n z = {rec_theta_sph:.2f} deg, a = {rec_phi_sph:.2f} deg, chi2/dof = {fmin:.2f}', fontsize = 12)
     plt.tick_params(axis='both', which='major', labelsize=16, width=1.2, length=8)
     plt.tick_params(axis='both', which='minor', labelsize=16, width=0.6, length=4)
     for spine in plt.gca().spines.values(): spine.set_linewidth(1.5)
@@ -1961,11 +1614,86 @@ def energy_restruction(root_path, event_number_int, det_pos_path=None):
     plt.xlim(0, 3.0)
     plt.grid(False)
     # plt.ylim(0, max(f_geo_pos) * 1.1)
-    plt.savefig(os.path.join(event_dir, 'che_fit_figure.png'), dpi = 300)
+    plt.savefig(os.path.join(efield_rec_dir + filename + '/', 'che_fit_figure.png'), dpi = 300)
     plt.close()
 
     #----------------------------------------------------------------------------------------
+    
+    shower_output = np.array([rec_x_xmax, rec_y_xmax, rec_z_xmax, chi2Sph,
+                              rec_theta_sph, rec_theta_err, rec_phi_sph, rec_phi_err,
+                              rec_A, rec_A_err, rec_wc, rec_wc_err, rec_dw, rec_dw_err, fmin,
+                              height, rho, alpha, corex, corey, corez, dXmax,
+                              chi2_che[0], chi2_che[4], chi2_che[1], chi2_che[5],
+                              chi2_che[2], chi2_che[6], chi2_che[3],
+                              E_rad_total_GeV, E_rad_total_err_GeV, E_rad_geo_GeV, E_rad_geo_err_GeV,
+                              E_rec_EeV])
+
+    np.savetxt(os.path.join(efield_rec_dir + filename + '/', 'shower_output.txt'), shower_output, fmt = '%.6e')
 
     #----------------------------------------------------------------------------------------
 
-    return energy_result, delta_angle
+    print("------------------------------------------------------------------------------------------------", flush = True)
+    print('\n', flush = True)
+
+    #----------------------------------------------------------------------------------------
+
+    return w, Fluence * early_late, delta_angle
+
+#--------------------------------------------------------------------------
+#--------------------------------------------------------------------------
+
+def reconstruct_by_path_index(root_path, entry):
+
+    root_path = str(root_path)
+
+    if efield_recons_from_efield_PWF(root_path, entry) != 0:
+        return None
+
+    energy_restruction(root_path, entry)
+
+    return root_path, entry
+
+#--------------------------------------------------------------------------
+
+def reconstruct_by_run_event(run_number, event_number):
+
+    from pathlib import Path
+
+    root_dir = Path('/sharegp/project/Grand/saveroot/')
+
+    root_files = sorted(root_dir.rglob(f'Trigger_*_RUN{run_number}_*_calibrated.root'))
+
+    if not root_files:
+        print(f'未找到 RUN{run_number} 对应的 ROOT 文件')
+        return
+
+    for root_path in root_files:
+
+        with uproot.open(root_path) as root_file:
+
+            event_numbers = root_file['teventadc']['event_number'].array(library = 'np')
+            indices = np.flatnonzero(event_numbers == event_number)
+
+        if len(indices) == 0: continue
+
+        entry = int(indices[0])
+        root_path = str(root_path)
+
+        print(f'ROOT file: {root_path}', flush = True)
+        print(f'Run number: {run_number}, Event number: {event_number}, Entry: {entry}', flush = True)
+
+        return reconstruct_by_path_index(root_path, entry)
+
+    print(f'未找到 RUN{run_number} 中的 event_number = {event_number}')
+
+#--------------------------------------------------------------------------
+
+if __name__ == '__main__':
+
+    # Method 1: Run number + Event number
+    reconstruct_by_run_event(10502, 10652)
+
+    # Method 2: ROOT file path + Entry index
+    # reconstruct_by_path_index('/path/to/file_calibrated.root', 0)
+
+#--------------------------------------------------------------------------
