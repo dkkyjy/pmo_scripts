@@ -107,7 +107,10 @@ def e_recons_real_MHz(Voc, Lce, Vnoise):
 
 #--------------------------------------------------------------------------
 
-REfile_grand = '/sharegp/project/Grand/pmo_scripts/reconstruction_candidate/parameter_files/EFL_data_3.2m_XYZ_20250313.mat' # 注意: 这里也是硬编码的路径, 指向 GRAND 天线的有效长度数据文件
+REfile_grand = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    'necessary_files', 'parameter_files', 'EFL_data_3.2m_XYZ_20250313.mat'
+)  # GRAND antenna effective-length data; relative to this script so any CWD works
 
 mat_data = scipy.io.loadmat(REfile_grand)
 EFL_all_grand = mat_data['EFL_all']

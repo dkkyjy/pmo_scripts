@@ -14,10 +14,10 @@ python -m pip install numpy scipy matplotlib SciencePlots iminuit uproot awkward
 
 文件较大，未随仓库提供。
 
-- 服务器路径：`/sharegp/project/Grand/pmo_scripts/reconstruction_candidate/parameter_files/EFL_data_3.2m_XYZ_20250313.mat`
+- 服务器路径：`/sharegp/project/Grand/pmo_scripts/reconstruction_candidate/necessary_files/parameter_files/EFL_data_3.2m_XYZ_20250313.mat`
 - 配置位置：`reconstruction_candidate.py` 中的 `REfile_grand`
 
-如果可以直接读取上述路径，无需修改。否则请将文件复制到可访问的位置，把 `REfile_grand` 改为该文件的完整路径。脚本导入时就会读取此文件。
+脚本按自身所在目录解析 `REfile_grand`（`necessary_files/parameter_files/EFL_data_3.2m_XYZ_20250313.mat`），因此在任意当前工作目录下运行都可找到该文件。如果文件在其他位置，请将文件复制到可访问的位置，再把 `REfile_grand` 改为该文件的完整路径。脚本导入时就会读取此文件。
 
 ## 3. 运行一个事例
 

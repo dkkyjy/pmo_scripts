@@ -17,10 +17,10 @@ The antenna effective length file is stored on the server because it is too larg
 **Server path**
 
 ```text
-/sharegp/project/Grand/pmo_scripts/reconstruction_candidate/parameter_files/EFL_data_3.2m_XYZ_20250313.mat
+/sharegp/project/Grand/pmo_scripts/reconstruction_candidate/necessary_files/parameter_files/EFL_data_3.2m_XYZ_20250313.mat
 ```
 
-If you can read the file at this location, no changes are needed. Otherwise, copy it to an accessible location and set `REfile_grand` in `reconstruction_candidate.py` to the full path of your copy. The script loads the file at import time.
+The script resolves `REfile_grand` relative to its own directory (`necessary_files/parameter_files/EFL_data_3.2m_XYZ_20250313.mat`), so it works from any current working directory. If the file is stored elsewhere, copy it to an accessible location and set `REfile_grand` in `reconstruction_candidate.py` to the full path of your copy. The script loads the file at import time.
 
 ## 3. Reconstruct an event
 
