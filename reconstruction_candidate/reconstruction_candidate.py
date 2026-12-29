@@ -993,8 +993,8 @@ def ADF_fit_freewc(x, y, z, ant_p, xs, ys, zs, theta0, phi0, dw0, A0, obs_altitu
 
     m = iminuit.Minuit(chi2, theta=theta0, phi=phi0, dw=dw0, A=A0, wc=float(np.clip(adf.wc, *wc_limits)))
 
-    m.limits = ([theta0 - 0.8, theta0 + 0.8],
-                [phi0 - 0.8, phi0 + 0.8],
+    m.limits = ([theta0 - 1.0, theta0 + 1.0],
+                [phi0 - 1.0, phi0 + 1.0],
                 [0.01, 5.0],
                 [A0 / 2, A0 * 1e3],
                 wc_limits)
