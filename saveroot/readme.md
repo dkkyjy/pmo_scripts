@@ -63,5 +63,5 @@ No branches are added or removed at the schema level; all edits happen within ex
 
 1. **`seconds` in `_SWM.yaml`**: Not yet present in the current YAML; `select_and_calibrate.py` currently warns and keeps the original `du_seconds` for surviving DUs.
 2. **Final version numbers (`X`)**: `cal_version` and `sel_version` default to `"X"` placeholders (versioning scheme, e.g. git commit / tag, to be finalized).
-3. **End-to-end test of `select_and_calibrate.py`**: `select_events.py` has been verified on `saveroot/test_data/` (`113` events); `select_and_calibrate.py` is syntax-checked (`py_compile`) but not yet run end-to-end on the updated `_SWM.yaml`.
+3. **End-to-end validation**: `select_events.py` has been verified on `saveroot/test_data/` (`113` events); `select_and_calibrate.py` passed a synthetic 2-event PyROOT 6.34.10 smoke test on 2026-12-25 (status filtering, GPS offset, `pos_x/y/z`, `trun` version fields), but still needs a run on the updated real `_SWM.yaml` for full validation.
 4. **Downstream validation**: Confirm `grandlib` / downstream consumers accept the updated `du_count`, `trun.data_generator_version`, and `teventvoltage` `pos_x/y/z` values.

@@ -1,9 +1,11 @@
 # Repository Guidelines
 
-Python analysis pipeline for the Dunhuang DU array: ROOT event data → calibration →
-causality matching → fingerprint filter → plane/spherical wave direction reconstruction
-→ cuts → fluence/energy reconstruction. Deep behavior lives in `README.md` (Chinese); this
-file is the agent map: what breaks, what is intentional, what will bite you.
+Python analysis pipeline for the Dunhuang DU array: ROOT event data → trigger calibration
+→ optional causality matching → optional fingerprint filter → plane/spherical wave direction
+reconstruction → cuts → fluence/energy reconstruction. `main.py` skips matching/fingerprint
+by default; `loop.py` runs calibration for trigger inputs. Deep behavior lives in
+`README.md` (Chinese); this file is the agent map: what breaks, what is intentional, what
+will bite you.
 
 ## Project Overview
 
@@ -17,9 +19,9 @@ file is the agent map: what breaks, what is intentional, what will bite you.
 
 ```
 ROOT ──readroot/read_*.py──► <out>/<date|coreas|starshape>/<stem>[_CH].yaml
-      ──main.py──► _matched.yaml ──► _matched_fingerprint.yaml
-                ──► _matched_fingerprint_PWM.yaml
-                ──► (in-memory cuts) ──► _matched_fingerprint_SWM.yaml ──► PWM again
+      ──calibration/run_calibration.py (trigger only, loop.py)──► <stem>_calibrated.yaml
+      ──main.py (default: skip matching/fingerprint)──► _PWM.yaml ──► cuts ──► _SWM.yaml ──► PWM again
+                ──(--no-skip-matching / --no-skip-fingerprint)──► _matched.yaml / _fingerprint.yaml
       ──loop.py──► <stem>.pdf (PNG merge, needs Pillow)
       ──run_parallel_reconstruction_fixed.py --candidates <PWM/SWM yaml>
                 ──► ./Reconstruction/<stem>_event_<n>/… + *_reconstruction_summary.yaml
@@ -32,8 +34,7 @@ Stage table (functions inside `main.py` `main()`):
 | 0 | layout detect (`det_pos` per event? `truth` block = simulation) | `main.py` `_load_det_pos_by_event` | — |
 | 1 | causality matching | `run_matching_stage` | `_matched.yaml` |
 | 2 | fingerprint | `run_fingerprint_stage` | `_matched_fingerprint.yaml` |
-| 2b | rtk positions (loop.py only, after the read stage) | `calibration/rtk_positions.py` | `<stem>_position.yaml` (`du_xyz` per DU, copied verbatim from the `new_cs` columns of `calibration/GRAND_GP65_RTK_positions_with13.csv`). The record per DU comes from the `du_id -> xyz` table `position/_gp65_rtksort.txt` (`--layout`), whose `(x, -y)` matches the CSV within 1 m for 66/68 points; DUs missing there fall back to `du_gps` nearest-neighbour and are logged |
-| 2c | time calibration (loop.py only) | `calibration/time_calibration.py` | `<stem>_toffset.yaml` (`time` calibrated from each event's `datetime`; the only place offsets are applied — `main.py` performs no calibration and takes its layout from the YAML's `du_xyz`) |
+| 2b | calibration (trigger only, loop.py only, after the read stage) | `calibration/run_calibration.py` | `<stem>_calibrated.yaml`: runs RTK positions (`du_xyz`), DU status (`status_X/Y/Z` from `calibration/du_status_hourly/`), and time calibration (`toffset`; per-event nearest daily table under `calibration/time_offset_by_day/`) in one pass. RTK default layout is `calibration/_gp65_rtksort.txt` + `calibration/GRAND_GP65_RTK_positions_with13.csv`. `--skip-position` / `--skip-time-calibration` skip only their sub-step; the output remains `<stem>_calibrated.yaml`. `main.py` performs no calibration |
 | 3 | PWM + PWF refine | `run_pwm_stage` | `_PWM.yaml` |
 | 4 | footprint + ring cut (memory only) | `apply_customized_cuts` | diagnostics CSV/PNG |
 | 5 | SWM | `run_swm_stage` | `_SWM.yaml` |
@@ -41,14 +42,17 @@ Stage table (functions inside `main.py` `main()`):
 
 Invariants that are load-bearing:
 
-- **The layout discriminator is `det_pos` per event *or* a `truth` block** (`main.py` `_load_det_pos_by_event`).
-  Every reader now writes per-event `du_xyz` (StarShape copies its embedded `det_pos`, CoREAS
-  copies the run tree's layout, trigger gets it from `loop.py`'s rtk step); `main.py` has no
-  `--det-pos` and exits 2 when `du_xyz` is missing.
-- **Only an embedded `det_pos`/`du_xyz` reaches the PWM/SWM caches.** Trigger and CoREAS rows carry
-  none (the static table stays the single source), so a `_PWM.yaml` from those readers is
-  not self-contained — pass `--det-pos` to standalone cut tools.
-- **Artifact suffixes are the API.** Paths come from `str.replace(".yaml", "_X.yaml")`
+- **Per-event `du_xyz` is the primary layout source; `det_pos` is a compatibility override.** Every
+  reader writes `du_xyz` (StarShape copies its embedded `det_pos`, CoREAS copies the run tree's
+  layout, trigger gets it from `loop.py`'s calibration step). `main.py` has no `--det-pos` and
+  exits 2 when `du_xyz` is missing. `_det_pos_table_from_yaml` derives `<stem>_du_xyz.txt` from
+  the input YAML (falling back to a sibling `_position.yaml` for old caches); `_load_det_pos_by_event`
+  still recognizes `det_pos` for legacy/StarShape inputs. Simulation detection is the `truth` block,
+  not the presence of a layout field.
+- **`du_xyz` and calibration fields are carried through stage caches.** `_CARRIED_FIELDS` in
+  `main.py` includes `du_xyz` plus status/toffset/calibration fields, so trigger and CoREAS rows
+  remain self-contained after calibration/read; do not assume PWM/SWM caches lack layouts.
+- **Artifact suffixes are the API.** Paths come from `_stage_path` / `.replace(".yaml", "_X.yaml")`
   (`run_matching_stage`, `run_fingerprint_stage`, `run_pwm_stage`, `run_swm_stage`) and are consumed by the reconstruction driver. Renaming a
   suffix breaks caches, plotting and downstream tools at once.
 - **Cache validity = exact dict equality** of `{path, exists, size, mtime_ns}` signatures
@@ -62,9 +66,9 @@ Invariants that are load-bearing:
   the same way. Alias: the 8th positional arg of `run_pwm_stage` is *not* an "enabled" flag.
 - **Reader-derived defaults** (`loop.py` `parse_cli_args`): all readers default
   `--skip-matching`/`--skip-fingerprint` on (`BooleanOptionalAction`, `--no-skip-*` wins),
-  and `coreas`/`starshape` force `--skip-footprint`/`--skip-ringcut` on — those cuts only
-  read the *static* `--det-pos` file and would drop every sim event. There is **no CLI
-  switch to re-enable the cuts for sims**.
+  and `coreas`/`starshape` force `--skip-footprint`/`--skip-ringcut` on — the customized cuts
+  use the static layout derived from the first event's `du_xyz` and would drop every sim event.
+  There is **no CLI switch to re-enable the cuts for sims**.
 - **Skip semantics differ by stage**: `--skip-matching` loads *source* metadata
   (`_load_event_metadata_map`), `--skip-fingerprint` prefers `<stem>_matched.yaml` when it exists
   (`skip_fingerprint_stage`). Both skip helpers are called before their `if skip_*` test, so their
@@ -83,9 +87,10 @@ Invariants that are load-bearing:
 | `find_event/` (legacy, unreferenced) | `matching_times.py`, `plane_wave_model.py`, `spherical_wave_model.py`, `background_rejection.py` — only `matching_times` and `background_rejection` even appear in the package `__all__`; nothing imports them |
 | `find_event/` (legacy) | `estimation.py`, `time_offset.py` — imported by nothing since `main.py` dropped its unused `fe_est` import; both are deletable |
 | `reconstruction_candidate/` | authoritative `reconstruction_candidate_fluence_error_fixed.py` (three orchestrators only) + `reconstruction_common.py` / `reconstruction_antenna.py` / `reconstruction_io.py` / `reconstruction_direction.py` + `run_parallel_reconstruction_fixed.py`; legacy twins without `_fixed`; `tests/` |
-| `position/` | DU layout files (`ID x y z`, `#` = disabled DU, space **or** comma separated) + `*_du_pair_theoretical.csv` cache |
-| `calibration/` | `jul24_locked_xyz_additive_utc.csv` (time windows + per-DU xyz offsets) |
-| `time_position_offset.py`, `du_pair_theoretical.py` | calibration subroutine; DU-pair theoretical-Δt cache builder |
+| `du_coords_CoreasDC2.txt`, `calibration/_gp65_rtksort.txt` | static DU layout tables (root CoREAS DC2 comma-separated; calibration RTK default layout); `du_pair_theoretical.py` caches `<layout>_du_pair_theoretical.csv` next to the source table |
+| `calibration/` | active calibration pipeline (`run_calibration.py`, `rtk_positions.py`, `du_status.py`, `time_calibration.py`, `time_position_offset.py`), RTK CSV, `time_offset_by_day/`, `du_status_hourly/`, `tests/`, plus legacy fixed-window `jul24_locked_xyz_additive_utc.csv` |
+| `calibration/time_position_offset.py`, `du_pair_theoretical.py` | time-offset window lookup; DU-pair theoretical-Δt cache builder |
+| `saveroot/` | independent PyROOT event selection/calibration tools (`select_events.py`, `select_and_calibrate.py`); needs a ROOT environment |
 | `restoration/` | old snapshot of the recon chain — do not edit |
 | `docs/solutions/` | documented solutions to past problems (bugs, workflow patterns), one file per solved problem, organized by category with YAML frontmatter (`module`, `tags`, `problem_type`); gitignored, local-only |
 
@@ -105,11 +110,13 @@ python loop.py --reader starshape --base-path /path/*_stshp_*.root --max-events 
 
 # single file
 python readroot/read_header.py F.root --date 2025/01/01 --out_dir_base ../Reco_Dir
-python main.py ../Reco_Dir/2025/01/01/Trigger_x.yaml --fig_name Trigger_x
-python -m find_event.shower_footprint_filter Trigger_x_PWM.yaml --det-pos position/_gp65_rtksort.txt
-python du_pair_theoretical.py position/_gp65_rtksort_2002_DU7.txt [--force-recompute]
+python main.py ../Reco_Dir/2025/01/01/Trigger_x_calibrated.yaml --fig_name Trigger_x
+python -m find_event.shower_footprint_filter Trigger_x_PWM.yaml --det-pos calibration/_gp65_rtksort.txt
+python du_pair_theoretical.py du_coords_CoreasDC2.txt [--force-recompute]
 
 # tests / syntax gate
+pytest calibration/tests -q
+pytest readroot/tests -q
 pytest reconstruction_candidate/tests -q
 python -m py_compile reconstruction_candidate/reconstruction_candidate_fluence_error_fixed.py \
                         reconstruction_candidate/reconstruction_common.py \
@@ -120,7 +127,7 @@ python -m py_compile reconstruction_candidate/reconstruction_candidate_fluence_e
 
 # ADF driver (no dry run; resume-by-default)
 python reconstruction_candidate/run_parallel_reconstruction_fixed.py \
-    --candidates Trigger_x_fingerprint_SWM.yaml --ncores 8 --det-pos position/du_coords_CoreasDC2.txt
+    --candidates Trigger_x_fingerprint_SWM.yaml --ncores 8 --det-pos du_coords_CoreasDC2.txt
 ```
 
 Useful bounding flags for a first run: `--limit` (stops the date scan early), `--max-events`, `--only-read`,
@@ -174,17 +181,17 @@ options; `--max-radius` is `coreas`-only.
 | `reconstruction_candidate/reconstruction_common.py` | path constants (`efield_rec_dir`, a CWD-relative literal; `DU_POS_TABLE` / `DU_ROTATION_FILE` / `_PARAM_DIR` with env overrides), plus `gps_to_lst` / `rotation_m` / `calculate_energy_fluence_and_error`; imports no sibling layer |
 | `reconstruction_candidate/reconstruction_antenna.py` | antenna response (EFL / ADC→Voc), the `REfile_grand` cache (loaded lazily), `tukey_wind`, and the DU rotation-table reader `read_du_rotation_angles`; the 30–250 MHz band is written inline, there is no band constant |
 | `reconstruction_candidate/reconstruction_io.py` | ROOT reading (`read_root_file_from_path`, `readroot` fallback), `_read_du_position_table`, `causality_filter` (writes a per-event-per-process temp file), `_COREAS_TRUTH_TREES` |
-| `time_position_offset.py` | `load_offset_windows` / `select_window` window lookup only (used by `calibration/time_calibration.py` and the ADF path); `DEFAULT_OFFSET_CSV` is module-anchored (CWD-independent) |
+| `calibration/time_position_offset.py` | `load_offset_windows` / `select_window` window lookup only (used by `calibration/time_calibration.py` and the ADF path); defaults to `calibration/time_offset_by_day/` for per-event daily tables (`--offset-csv` can pin a fixed CSV such as `jul24_locked_xyz_additive_utc.csv`); module-anchored, CWD-independent |
 
 Docs status: `README.md` is the authoritative deep dive (Chinese) — read it before changing
-CLI behavior — but it is stale in places: `--offset-csv` is `None` in both CLIs with the real
-default applied late (`time_position_offset.py:32`); its flag table prints
-`coreas/starshape 下默认关` for `--skip-footprint`/`--skip-ringcut` (`README.md:127`) while its
-own difference table says 默认 **True** (`README.md:211`) and `loop.py:918-920` forces both on
-for sim readers; and the documented `adf_angles_from_voc(gps-style)` signature is the old one
-(`adf_angles_from_voc` in `reconstruction_candidate/reconstruction_candidate_fluence_error_fixed.py`).
-`reconstruction_candidate/*.md` describe the **legacy** non-`_fixed` modules (15/16-column
-results, 108-start ADF grid) — do not trust them for the current chain (18 columns, 36 starts).
+CLI behavior. It was reconciled on 2026-12-25 with the current calibration pipeline
+(`<stem>_calibrated.yaml`, `--offset-csv` default `None` + `calibration/time_offset_by_day/`,
+default `--base-path` `/sharegp/project/Grand/DunhuangData/ROOTFile/TD`, sim-forced
+`--skip-footprint`/`--skip-ringcut`). `reconstruction_candidate/*.md` describe the **legacy**
+non-`_fixed` modules (15/16-column results, 108-start ADF grid) and carry a legacy banner;
+the current chain is documented in `reconstruction_candidate/README.md` (18 columns, 36 starts).
+`CONCEPTS.md` was updated for `du_xyz` vs `det_pos`. The full audit trail is in
+`docs/reviews/2026-12-25-documentation-audit.md`.
 
 ## Runtime/Tooling Preferences
 
@@ -205,44 +212,54 @@ results, 108-start ADF grid) — do not trust them for the current chain (18 col
   `RECON_GALACTIC_MAT`, `RECON_PG_MAT` and `RECON_ZANT_CSV` override galactic-noise inputs
   (normally taken relative to `RECON_PARAM_DIR`), and `RECON_ROOT`/`RECON_EVENT`/`RECON_ADF_VOC_WINDOW`
   only drive the module's own `__main__` demo.
-- Machine-specific defaults: `--base-path /mnt/sdb2/users/m/mapx/…` (`loop.py:723`),
-  `--out-dir-base ../Reco_Dir`, `./Reconstruction/` for ADF outputs (`main.py` has no
-  `--det-pos`: it derives the layout from the YAML's `du_xyz`). Several code defaults point at files that
-  do not exist: `reconstruction_candidate/parameter_files/` (EFL `.mat`, rotation table) and
-  `<repo>/_gp65_rtksort.txt` (the real file is `position/_gp65_rtksort.txt`).
+- Machine-specific defaults: `--base-path /sharegp/project/Grand/DunhuangData/ROOTFile/TD`
+  (`loop.py:561-562`), `--out-dir-base ../Reco_Dir`, `./Reconstruction/` for ADF outputs
+  (`main.py` has no `--det-pos`: it derives the layout from the YAML's `du_xyz`). Several code
+  defaults point at files that do not exist in a fresh clone: `reconstruction_candidate/parameter_files/`
+  (EFL `.mat`, rotation table) and `<repo>/_gp65_rtksort.txt` (the real RTK layout is
+  `calibration/_gp65_rtksort.txt`; CoREAS layout is root `du_coords_CoreasDC2.txt`).
 - `.gitignore` is blanket (`*.yaml *.json *.csv *.txt *.png *.pdf *.log *.mat`) and also hides
-  `.github/`, `docs/`, root `/tests/`. Required inputs (`position/*.txt`, `calibration/*.csv`)
-  exist only because they are force-tracked — never commit run artifacts.
+  `.github/`, `docs/`, root `/tests/`. Required inputs (`du_coords_CoreasDC2.txt`,
+  `calibration/_gp65_rtksort.txt`, `calibration/GRAND_GP65_RTK_positions_with13.csv`,
+  `calibration/jul24_locked_xyz_additive_utc.csv`) exist only because they are force-tracked —
+  never commit run artifacts.
 
 ## Testing & QA
 
-- Suite: `reconstruction_candidate/tests/` (tracked; root `tests/` does not exist and is ignored).
-  `pytest reconstruction_candidate/tests -q` → **88 collected, 61 passed, 27 skipped** without
-  ROOT data, ~33 s (25 skips are real-input ADF cases gated by `PYTEST_COREAS_ROOT`; 2 are
-  placeholders needing the absent `parameter_files/` EFL table).
-  With `PYTEST_COREAS_ROOT=<CoREAS-AN event dir>` the real-input tests run and add a cross-input
-  direction agreement gate (`< 3°`).
-- Coverage is the ADF/PWF/SWF chain plus the driver around it (`--cov` on the package reports
-  46% for `reconstruction_candidate_fluence_error_fixed.py`; the rest is EFL-blocked physics):
-  `reconstruction_candidate_fluence_error_fixed.py` and `run_parallel_reconstruction_fixed.py`
-  (task loading, resume short-circuit, `reconstruct_one` statuses 0–3, summary assembly, and a
+- Suites (all tracked; run from the repo root):
+  - `pytest calibration/tests -q` — calibration pipeline (`rtk_positions`, `du_status`,
+    `time_calibration`, `run_calibration`) and `loop`/`main` CLI passthrough; observed
+    **74 passed** (2026-12-25).
+  - `pytest readroot/tests -q` — trigger YAML reader; observed **5 passed** (2026-12-25).
+  - `pytest reconstruction_candidate/tests -q` — ADF/PWF/SWF chain plus driver; **101
+    collected, 73 passed, 1 failed, 27 skipped** in the current checkout (2026-12-25).
+    The failure is `test_adf_real_geometry_wc_is_not_identifiable`, which still reads the
+    old `position/du_coords_CoreasDC2.txt` path; the layout file is now at the repo root
+    `du_coords_CoreasDC2.txt` (fix the test path or restore the layout location). 25 skips
+    are real-input ADF cases gated by `PYTEST_COREAS_ROOT`; 2 are placeholders needing the
+    absent `parameter_files/` EFL table. With `PYTEST_COREAS_ROOT=<CoREAS-AN event dir>` the
+    real-input tests run and add a cross-input direction agreement gate (`< 3°`).
+- `find_event/`, `restoration/`, and `saveroot/` have **no pytest suite** (saveroot has a
+  synthetic PyROOT smoke test documented in `saveroot/readme.md`). Changing an untested CLI,
+  stage suffix or reader is verified by running it.
+- `reconstruction_candidate/tests` covers the ADF/PWF/SWF chain plus the driver around it
+  (`reconstruction_candidate_fluence_error_fixed.py` and `run_parallel_reconstruction_fixed.py`:
+  task loading, resume short-circuit, `reconstruct_one` statuses 0–3, summary assembly, and a
   real-subprocess end-to-end that exercises only the resume path because the physics entries need
-  `parameter_files/`). `loop.py`, `main.py`, `readroot/`, `find_event/`, `restoration/` have
-  **zero tests**. Changing the CLI, a stage suffix or a reader is verified by running it, not by
-  the suite.
+  `parameter_files/`). It encodes contracts that are easy to violate: 20-tuple indexing confined
+  to `direction_result_from_tuple` (source-regex guard), `dw_err = NaN`, `_COREAS_TRUTH_TREES`
+  single literal, and "direction-only entry points write no files". Tests import modules flat
+  via `tests/conftest.py`, which injects both `reconstruction_candidate/` and the repo root into
+  `sys.path`.
 - Use `python -m py_compile <file>` as the syntax gate (the project's own practice); there is no
   lint/format config — the stale `.ruff_cache/` is not enforcement. No CI: `.github/` is gitignored.
-- The suite encodes contracts that are easy to violate: 20-tuple indexing confined to
-  `direction_result_from_tuple` (source-regex guard), `dw_err = NaN`, `_COREAS_TRUTH_TREES`
-  single literal, and "direction-only entry points write no files". Tests import the module flat
-  (`import reconstruction_candidate_fluence_error_fixed as m`) via `tests/conftest.py`, which
-  injects both `reconstruction_candidate/` and the repo root into `sys.path`.
 - Not usable as shipped: `tests/run_adf_equiv.py` needs a `--baseline` module that is not
   committed; `_write_synthetic_tadc` self-skips on uproot/awkward versions that cannot write
   3-D jagged branches.
 - Manual ladder when no test covers the change: dry-run `loop.py` (`--limit 1`), run one reader
-  to YAML, run `main.py` on that YAML (writes artifacts in place), then diff the YAML fields you
-  touched. `run_parallel_reconstruction_fixed.py` has **no** dry-run flag.
+  to YAML (run calibration for trigger), run `main.py` on that YAML (writes artifacts in place),
+  then diff the YAML fields you touched. `run_parallel_reconstruction_fixed.py` has **no**
+  dry-run flag.
 - Never commit: `*.yaml`/`*.json`/`*.csv`/`*.png`/`*.pdf`/`*.log`, `loop.log`, `.pytest_cache/`,
   `Reconstruction/`, `docs/`. Prefer `--force-recompute` over deleting caches by hand when a
   signature looks stale.
