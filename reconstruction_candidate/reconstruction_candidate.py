@@ -1054,8 +1054,8 @@ def recons_angle(x, y, z, t, p, init_input, obs_altitude, p_sigma=None, site_alt
     
     rec_wc, rec_wc_err = np.nan, 0.0 # 新方法: 自由拟合 wc; free_wc = False  # 原方法：由敦煌折射率确定 wc
     
-    thetalist = np.linspace(zenith_ini - 0.5, zenith_ini + 0.5, 3)
-    philist = np.linspace(azimuth_ini - 0.5, azimuth_ini + 0.5, 3) # 这两个参数范围是否给的太窄, 真实情况应当是 0-90, 0-360 ????
+    thetalist = np.linspace(zenith_ini - 1.0, zenith_ini + 1.0, 3)
+    philist = np.linspace(azimuth_ini - 1.0, azimuth_ini + 1.0, 3)
     dwList = np.linspace(0.1, 4., 4)
     Alist = np.linspace(max(p), 3 * max(p), 3)
     
